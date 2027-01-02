@@ -1,0 +1,34 @@
+{
+  "version": "2.11.0",
+  "platform": "Darwin-arm64",
+  "benchmarks": {
+    "vec_100k_768d_v32": {
+      "median_ms": 21.311,
+      "top1_id": 42424,
+      "recall_at_10_vs_f32": 1.0
+    },
+    "vec_100k_768d_v16": {
+      "median_ms": 13.47,
+      "top1_id": 42424,
+      "recall_at_10_vs_f32": 1.0
+    },
+    "vec_100k_768d_vq8": {
+      "median_ms": 6.817,
+      "top1_id": 42424,
+      "recall_at_10_vs_f32": 1.0
+    },
+    "vec_100k_768d_vb1": {
+      "median_ms": 5.744,
+      "top1_id": 42424,
+      "recall_at_10_vs_f32": 0.2
+    },
+    "vec_100k_768d_vq8_filtered_5pct": {
+      "median_ms": 10.341,
+      "top1_id": 42424
+    },
+    "fts_50k_build_ms": 258.99,
+    "fts_50k_exact_symbol_ms": 3.729,
+    "upsert_50k_single_row_ms": 1.196,
+    "fts_50k_wal_dirty_ms": 3.474
+  }
+}

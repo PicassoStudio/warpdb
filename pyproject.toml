@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warpdb"
-version = "2.10.0"
+version = "2.11.0"
 description = "Native C++23 FTLC-powered compiled analytical SQL engine with Umbra German strings, Arrow C Data Interface, and zero-FFI C++23 UDFs"
 readme = "README.md"
 requires-python = ">=3.10"

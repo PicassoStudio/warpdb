@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "warpdb/vec_simd.hpp"
+
 namespace warpdb {
 
 enum class WarpType : int32_t {
@@ -33,6 +35,7 @@ enum class WarpType : int32_t {
     INTERVAL = 17,
     BYTEA = 18,
     INET = 19,
+    FIXED_VEC = 20,
 };
 
 struct WarpInet {
@@ -1018,6 +1021,7 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::INTERVAL: return "interval";
         case WarpType::BYTEA: return "bytea";
         case WarpType::INET: return "inet";
+        case WarpType::FIXED_VEC: return "fixed_vec";
     }
     return "int64";
 }
@@ -1044,6 +1048,10 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "interval") return WarpType::INTERVAL;
     if (lo == "bytea" || lo == "blob" || lo == "binary") return WarpType::BYTEA;
     if (lo == "inet" || lo == "cidr") return WarpType::INET;
+    if (lo == "fixed_vec" || lo == "vector" || lo == "vector_f32" || lo == "vector_f16" ||
+        lo == "halfvec" || lo == "vector_q8" || lo == "vector_q8_0" || lo == "vector_b1" || lo == "bitvec") {
+        return WarpType::FIXED_VEC;
+    }
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -1064,6 +1072,10 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "INTERVAL") return WarpType::INTERVAL;
     if (u == "BYTEA" || u == "BLOB" || u == "BINARY" || u == "VARBINARY") return WarpType::BYTEA;
     if (u == "INET" || u == "CIDR") return WarpType::INET;
+    if (u == "FIXED_VEC" || u == "VECTOR" || u == "VECTOR_F32" || u == "VECTOR_F16" ||
+        u == "HALFVEC" || u == "VECTOR_Q8" || u == "VECTOR_Q8_0" || u == "VECTOR_B1" || u == "BITVEC") {
+        return WarpType::FIXED_VEC;
+    }
     if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR" || u == "JSON" || u == "JSONB") return WarpType::GERMAN_STRING;
     if (u == "LIST" || u == "ARRAY" || (u.size() >= 2 && u.substr(u.size() - 2) == "[]") || u.rfind("LIST", 0) == 0 || u.rfind("ARRAY", 0) == 0) return WarpType::LIST;
     if (u == "STRUCT" || u.rfind("STRUCT", 0) == 0) return WarpType::STRUCT;
@@ -1090,6 +1102,7 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::UUID: return "WarpUuid";
         case WarpType::INTERVAL: return "WarpInterval";
         case WarpType::INET: return "WarpInet";
+        case WarpType::FIXED_VEC: return "const uint8_t*";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested";
@@ -1116,11 +1129,17 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::UUID: return 16;
         case WarpType::INTERVAL: return 16;
         case WarpType::INET: return 24;
+        case WarpType::FIXED_VEC: return 0; // Variable per-column stride; use col_row_bytes()
         case WarpType::LIST: return 4;
         case WarpType::STRUCT: return 0;
         case WarpType::MAP: return 4;
     }
     return 8;
+}
+
+inline size_t col_row_bytes(WarpType t, VecElem vec_elem, int32_t vec_dim) {
+    if (t == WarpType::FIXED_VEC) return vec_row_bytes(vec_elem, vec_dim);
+    return warp_type_itemsize(t);
 }
 
 inline bool is_gs_backed(WarpType t) {
@@ -1136,6 +1155,8 @@ struct TypeDesc {
     std::string field_name;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     std::vector<TypeDesc> children;
 
     static TypeDesc scalar(WarpType t, int32_t prec = 0, int32_t sc = 0, std::string fname = "") {
@@ -1144,6 +1165,15 @@ struct TypeDesc {
         d.field_name = std::move(fname);
         d.decimal_precision = prec;
         d.decimal_scale = sc;
+        return d;
+    }
+
+    static TypeDesc fixed_vec(VecElem elem, int32_t dim, std::string fname = "") {
+        TypeDesc d;
+        d.dtype = WarpType::FIXED_VEC;
+        d.field_name = std::move(fname);
+        d.vec_elem = elem;
+        d.vec_dim = dim;
         return d;
     }
 
@@ -1182,11 +1212,16 @@ struct TypeDesc {
     bool operator==(const TypeDesc& o) const {
         return dtype == o.dtype && field_name == o.field_name &&
                decimal_precision == o.decimal_precision && decimal_scale == o.decimal_scale &&
+               vec_dim == o.vec_dim && vec_elem == o.vec_elem &&
                children == o.children;
     }
 };
 
 inline std::string format_type_desc(const TypeDesc& td) {
+    if (td.dtype == WarpType::FIXED_VEC) {
+        if (td.vec_elem == VecElem::F32) return "vector(" + std::to_string(td.vec_dim) + ")";
+        return std::string("vector_") + vec_elem_name(td.vec_elem) + "(" + std::to_string(td.vec_dim) + ")";
+    }
     if (td.dtype == WarpType::LIST) {
         if (!td.children.empty()) return "list<" + format_type_desc(td.children[0]) + ">";
         return "list<int64>";

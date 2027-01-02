@@ -137,9 +137,87 @@ using OwnedArrowArray = std::unique_ptr<ArrowArray, ArrowArrayDeleter>;
 struct ArrowSchemaPriv {
     std::string format;
     std::string name;
+    std::string metadata_bytes;
     std::vector<OwnedArrowSchema> children;
     std::vector<ArrowSchema*> child_ptrs;
 };
+
+// Encode Arrow C Data Interface key/value metadata buffer:
+// int32 num_pairs, then for each pair: int32 key_len, key_bytes, int32 val_len, val_bytes
+std::string encode_arrow_metadata(const std::vector<std::pair<std::string, std::string>>& kvs) {
+    std::string out;
+    int32_t np = static_cast<int32_t>(kvs.size());
+    out.append(reinterpret_cast<const char*>(&np), 4);
+    for (const auto& kv : kvs) {
+        int32_t kl = static_cast<int32_t>(kv.first.size());
+        int32_t vl = static_cast<int32_t>(kv.second.size());
+        out.append(reinterpret_cast<const char*>(&kl), 4);
+        out.append(kv.first);
+        out.append(reinterpret_cast<const char*>(&vl), 4);
+        out.append(kv.second);
+    }
+    return out;
+}
+
+bool parse_arrow_ext_metadata(const char* meta, std::string& out_ext_name, std::string& out_ext_meta) {
+    out_ext_name.clear();
+    out_ext_meta.clear();
+    if (!meta) return false;
+    int32_t np = 0;
+    std::memcpy(&np, meta, 4);
+    if (np <= 0 || np > 128) return false;
+    const char* p = meta + 4;
+    for (int32_t i = 0; i < np; ++i) {
+        int32_t kl = 0, vl = 0;
+        std::memcpy(&kl, p, 4); p += 4;
+        if (kl < 0 || kl > 4096) return false;
+        std::string_view k(p, static_cast<size_t>(kl)); p += kl;
+        std::memcpy(&vl, p, 4); p += 4;
+        if (vl < 0 || vl > 65536) return false;
+        std::string_view v(p, static_cast<size_t>(vl)); p += vl;
+        if (k == "ARROW:extension:name") out_ext_name.assign(v);
+        else if (k == "ARROW:extension:metadata") out_ext_meta.assign(v);
+    }
+    return !out_ext_name.empty();
+}
+
+std::string decode_base64_bytes(std::string_view s) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::string out;
+    out.reserve((s.size() * 3u) / 4u + 3u);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char ch : s) {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+        int8_t v = kDec[ch];
+        if (v == -2) break; // '=' padding
+        if (v < 0) throw std::runtime_error("Invalid base64 character in parameter");
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
 
 void release_arrow_schema(struct ArrowSchema* s) {
     if (!s || !s->release) return;
@@ -291,6 +369,12 @@ std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
         case warpdb::WarpType::UUID: return "w:16";
         case warpdb::WarpType::INTERVAL: return "tin";
         case warpdb::WarpType::INET: return "w:24";
+        case warpdb::WarpType::FIXED_VEC: {
+            if (col.vec_elem == warpdb::VecElem::F32 || col.vec_elem == warpdb::VecElem::F16) {
+                return "+w:" + std::to_string(col.vec_dim);
+            }
+            return "w:" + std::to_string(warpdb::vec_row_bytes(col.vec_elem, col.vec_dim));
+        }
         case warpdb::WarpType::LIST: return "+l";
         case warpdb::WarpType::STRUCT: return "+s";
         case warpdb::WarpType::MAP: return "+m";
@@ -395,13 +479,40 @@ void import_arrow_column_recursive(
         if (ca->children[0]->length < 0) {
             throw std::runtime_error("Arrow FixedSizeList child array has negative length");
         }
-        if (n > 0 && list_sz > std::numeric_limits<int32_t>::max() / n) {
-            throw std::runtime_error("Arrow FixedSizeList span exceeds 32-bit offset limit");
-        }
-        int64_t base_child = off * list_sz;
-        int64_t child_cnt = n * list_sz;
+        int64_t base_child = checked_mul_i64(off, list_sz, "Arrow FixedSizeList base offset");
+        int64_t child_cnt = checked_mul_i64(n, list_sz, "Arrow FixedSizeList child count");
         if (base_child < 0 || base_child > ca->children[0]->length || child_cnt > ca->children[0]->length - base_child) {
             throw std::runtime_error("Arrow FixedSizeList child length out of bounds");
+        }
+        std::string ext_name, ext_meta;
+        parse_arrow_ext_metadata(cs->metadata, ext_name, ext_meta);
+        std::string_view cfmt = cs->children[0]->format ? std::string_view(cs->children[0]->format) : std::string_view{};
+        bool child_has_nulls = (ca->children[0]->null_count > 0);
+        bool force_fixed_vec = (ext_name == "warpdb.vec_f32" || ext_name == "warpdb.vec_f16" ||
+                                cfmt == "e" ||
+                                (cfmt == "f" && n > 0 && list_sz > std::numeric_limits<int32_t>::max() / n));
+        if (force_fixed_vec && (cfmt == "f" || cfmt == "e") && !child_has_nulls && list_sz <= warpdb::kMaxVecDim) {
+            const ArrowArray* ch_a = ca->children[0];
+            if (ch_a->n_buffers < 2 || !ch_a->buffers || (child_cnt > 0 && !ch_a->buffers[1])) {
+                throw std::runtime_error("Arrow FixedSizeList child missing data buffer");
+            }
+            warpdb::VecElem ve = (cfmt == "e") ? warpdb::VecElem::F16 : warpdb::VecElem::F32;
+            size_t esz = (ve == warpdb::VecElem::F16) ? 2u : 4u;
+            rc.dtype = warpdb::WarpType::FIXED_VEC;
+            rc.vec_elem = ve;
+            rc.vec_dim = static_cast<int32_t>(list_sz);
+            size_t bytes = checked_alloc_bytes(child_cnt, esz, "Arrow FIXED_VEC");
+            rc.data.resize(bytes);
+            if (bytes > 0) {
+                int64_t ch_off = checked_add_i64(ch_a->offset, base_child, "Arrow FIXED_VEC child offset");
+                std::memcpy(rc.data.data(),
+                            static_cast<const uint8_t*>(ch_a->buffers[1]) + static_cast<size_t>(ch_off) * esz,
+                            bytes);
+            }
+            return;
+        }
+        if (n > 0 && list_sz > std::numeric_limits<int32_t>::max() / n) {
+            throw std::runtime_error("Arrow FixedSizeList span exceeds 32-bit offset limit");
         }
         rc.dtype = warpdb::WarpType::LIST;
         rc.data.resize(checked_alloc_bytes(checked_add_i64(n, 1, "Arrow fixed list offsets"), sizeof(int32_t), "Arrow fixed list offsets"), 0);
@@ -687,25 +798,60 @@ void import_arrow_column_recursive(
                 }
             }
         }
-    } else if (fmt == "w:16") {
+    } else if (fmt.size() >= 3 && fmt.substr(0, 2) == "w:") {
         require_buf(1);
-        rc.dtype = warpdb::WarpType::UUID;
-        rc.data.resize(checked_alloc_bytes(n, 16, "Arrow UUID"));
-        if (n > 0) {
-            std::memcpy(
-                rc.data.data(),
-                static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow UUID offset"),
-                static_cast<size_t>(n) * 16);
+        int64_t wbytes = 0;
+        for (size_t k = 2; k < fmt.size(); ++k) {
+            char ch = fmt[k];
+            if (ch < '0' || ch > '9') throw std::runtime_error("Invalid Arrow FixedSizeBinary format: " + std::string(fmt));
+            wbytes = wbytes * 10 + (ch - '0');
+            if (wbytes > 1048576) throw std::runtime_error("Arrow FixedSizeBinary width out of range");
         }
-    } else if (fmt == "w:24") {
-        require_buf(1);
-        rc.dtype = warpdb::WarpType::INET;
-        rc.data.resize(checked_alloc_bytes(n, 24, "Arrow INET"));
-        if (n > 0) {
-            std::memcpy(
-                rc.data.data(),
-                static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 24, "Arrow INET offset"),
-                static_cast<size_t>(n) * 24);
+        // Check Arrow extension metadata BEFORE w:16 (UUID) / w:24 (INET) so 128-bit/192-bit B1 never collides.
+        std::string ext_name, ext_meta;
+        if (parse_arrow_ext_metadata(cs->metadata, ext_name, ext_meta) &&
+            (ext_name == "warpdb.vec_q8_0" || ext_name == "warpdb.vec_b1")) {
+            warpdb::VecElem ve = (ext_name == "warpdb.vec_b1") ? warpdb::VecElem::B1 : warpdb::VecElem::Q8_0;
+            int32_t vdim = 0;
+            if (!ext_meta.empty()) {
+                auto j = warpdb::parse_json(ext_meta);
+                if (j.is_object() && j.has("dim")) vdim = static_cast<int32_t>(j.at("dim").as_int());
+            }
+            if (vdim <= 0 || vdim > warpdb::kMaxVecDim ||
+                static_cast<size_t>(wbytes) != warpdb::vec_row_bytes(ve, vdim)) {
+                throw std::runtime_error("Arrow FIXED_VEC extension dim/width mismatch");
+            }
+            rc.dtype = warpdb::WarpType::FIXED_VEC;
+            rc.vec_elem = ve;
+            rc.vec_dim = vdim;
+            size_t total_b = checked_alloc_bytes(n, static_cast<size_t>(wbytes), "Arrow FIXED_VEC");
+            rc.data.resize(total_b);
+            if (total_b > 0) {
+                std::memcpy(
+                    rc.data.data(),
+                    static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, wbytes, "Arrow FIXED_VEC offset"),
+                    total_b);
+            }
+        } else if (wbytes == 16) {
+            rc.dtype = warpdb::WarpType::UUID;
+            rc.data.resize(checked_alloc_bytes(n, 16, "Arrow UUID"));
+            if (n > 0) {
+                std::memcpy(
+                    rc.data.data(),
+                    static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow UUID offset"),
+                    static_cast<size_t>(n) * 16);
+            }
+        } else if (wbytes == 24) {
+            rc.dtype = warpdb::WarpType::INET;
+            rc.data.resize(checked_alloc_bytes(n, 24, "Arrow INET"));
+            if (n > 0) {
+                std::memcpy(
+                    rc.data.data(),
+                    static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 24, "Arrow INET offset"),
+                    static_cast<size_t>(n) * 24);
+            }
+        } else {
+            throw std::runtime_error("Unsupported Arrow C Data Interface format: " + std::string(fmt));
         }
     } else if (fmt == "tin") {
         require_buf(1);
@@ -924,6 +1070,50 @@ void export_arrow_column_recursive(
             null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
             c_apriv->owned_data.data(),
         };
+    } else if (col.dtype == warpdb::WarpType::FIXED_VEC) {
+        if (col.vec_elem == warpdb::VecElem::F32 || col.vec_elem == warpdb::VecElem::F16) {
+            c_apriv->buffers = { null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr };
+            auto ch_s = OwnedArrowSchema(new ArrowSchema{});
+            auto ch_a = OwnedArrowArray(new ArrowArray{});
+            auto ch_sp = std::make_unique<ArrowSchemaPriv>();
+            auto ch_ap = std::make_unique<ArrowArrayPriv>();
+            ch_sp->format = (col.vec_elem == warpdb::VecElem::F16) ? "e" : "f";
+            ch_sp->name = "item";
+            ch_s->format = ch_sp->format.c_str();
+            ch_s->name = ch_sp->name.c_str();
+            ch_s->flags = 0;
+            ch_s->private_data = ch_sp.release();
+            ch_s->release = release_arrow_schema;
+
+            ch_ap->owned_data = col.data;
+            ch_ap->buffers = { nullptr, ch_ap->owned_data.data() };
+            ch_a->length = n_rows * static_cast<int64_t>(col.vec_dim);
+            ch_a->null_count = 0;
+            ch_a->offset = 0;
+            ch_a->n_buffers = 2;
+            ch_a->buffers = ch_ap->buffers.data();
+            ch_a->private_data = ch_ap.release();
+            ch_a->release = release_arrow_array;
+
+            c_spriv->children.push_back(std::move(ch_s));
+            c_spriv->child_ptrs.push_back(c_spriv->children[0].get());
+            c_apriv->children.push_back(std::move(ch_a));
+            c_apriv->child_ptrs.push_back(c_apriv->children[0].get());
+            c_spriv->metadata_bytes = encode_arrow_metadata({
+                {"ARROW:extension:name", (col.vec_elem == warpdb::VecElem::F16) ? "warpdb.vec_f16" : "warpdb.vec_f32"},
+                {"ARROW:extension:metadata", "{\"dim\":" + std::to_string(col.vec_dim) + "}"},
+            });
+        } else {
+            c_apriv->owned_data = col.data;
+            c_apriv->buffers = {
+                null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+                c_apriv->owned_data.data(),
+            };
+            c_spriv->metadata_bytes = encode_arrow_metadata({
+                {"ARROW:extension:name", (col.vec_elem == warpdb::VecElem::B1) ? "warpdb.vec_b1" : "warpdb.vec_q8_0"},
+                {"ARROW:extension:metadata", "{\"dim\":" + std::to_string(col.vec_dim) + "}"},
+            });
+        }
     } else {
         c_apriv->owned_data = col.data;
         c_apriv->buffers = {
@@ -933,6 +1123,9 @@ void export_arrow_column_recursive(
     }
 
     c_spriv->format = arrow_format_for(col, use_large_str);
+    if (!c_spriv->metadata_bytes.empty()) {
+        cs->metadata = c_spriv->metadata_bytes.data();
+    }
     c_spriv->name = col.name;
     cs->format = c_spriv->format.c_str();
     cs->name = c_spriv->name.c_str();
@@ -1280,7 +1473,102 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
             }
             return pv;
         }
+        if (wt == "vec_f32_b64" || wt == "vec_f32") {
+            pv.dtype = warpdb::WarpType::FIXED_VEC;
+            pv.vec_elem = warpdb::VecElem::F32;
+            if (v.has("b64") && v.at("b64").is_string()) {
+                std::string raw = decode_base64_bytes(v.at("b64").sval);
+                if (raw.empty() || (raw.size() % 4u) != 0u) throw std::runtime_error("Invalid vec_f32_b64 byte length");
+                size_t d = raw.size() / 4u;
+                if (d > static_cast<size_t>(warpdb::kMaxVecDim)) throw std::runtime_error("Vector param dim exceeds maximum");
+                pv.vec_dim = static_cast<int32_t>(d);
+                pv.fvec.resize(d);
+                std::memcpy(pv.fvec.data(), raw.data(), raw.size());
+                pv.vec_raw.assign(reinterpret_cast<const uint8_t*>(raw.data()), reinterpret_cast<const uint8_t*>(raw.data()) + raw.size());
+            } else if (v.has("v") && v.at("v").is_array()) {
+                const auto& arr = v.at("v").arr;
+                if (arr.empty() || arr.size() > static_cast<size_t>(warpdb::kMaxVecDim)) {
+                    throw std::runtime_error("Invalid vec_f32 array length");
+                }
+                pv.vec_dim = static_cast<int32_t>(arr.size());
+                pv.fvec.resize(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) pv.fvec[i] = static_cast<float>(arr[i].as_double());
+                pv.vec_raw.resize(arr.size() * 4u);
+                std::memcpy(pv.vec_raw.data(), pv.fvec.data(), pv.vec_raw.size());
+            } else {
+                throw std::runtime_error("Invalid typed vec_f32 parameter");
+            }
+            return pv;
+        }
+        if (wt == "vec_f16_b64") {
+            pv.dtype = warpdb::WarpType::FIXED_VEC;
+            pv.vec_elem = warpdb::VecElem::F16;
+            if (!v.has("b64") || !v.at("b64").is_string()) throw std::runtime_error("Missing b64 in vec_f16_b64");
+            std::string raw = decode_base64_bytes(v.at("b64").sval);
+            if (raw.empty() || (raw.size() % 2u) != 0u) throw std::runtime_error("Invalid vec_f16_b64 byte length");
+            size_t d = raw.size() / 2u;
+            if (d > static_cast<size_t>(warpdb::kMaxVecDim)) throw std::runtime_error("Vector param dim exceeds maximum");
+            pv.vec_dim = static_cast<int32_t>(d);
+            pv.vec_raw.assign(reinterpret_cast<const uint8_t*>(raw.data()), reinterpret_cast<const uint8_t*>(raw.data()) + raw.size());
+            pv.fvec.resize(d);
+            warpdb::decode_vec_row_to_f32(pv.vec_raw.data(), warpdb::VecElem::F16, pv.vec_dim, pv.fvec.data());
+            return pv;
+        }
+        if (wt == "vec_q8_b64") {
+            pv.dtype = warpdb::WarpType::FIXED_VEC;
+            pv.vec_elem = warpdb::VecElem::Q8_0;
+            if (!v.has("b64") || !v.at("b64").is_string()) throw std::runtime_error("Missing b64 in vec_q8_b64");
+            std::string raw = decode_base64_bytes(v.at("b64").sval);
+            if (raw.empty() || raw.size() > static_cast<size_t>(warpdb::kMaxVecDim)) {
+                throw std::runtime_error("Invalid vec_q8_b64 length");
+            }
+            pv.vec_dim = static_cast<int32_t>(raw.size());
+            float sc = v.has("scale") ? static_cast<float>(v.at("scale").as_double()) : (1.0f / 127.0f);
+            float on = v.has("orig_norm") ? static_cast<float>(v.at("orig_norm").as_double()) : 1.0f;
+            pv.vec_raw.assign(warpdb::vec_row_bytes(warpdb::VecElem::Q8_0, pv.vec_dim), 0);
+            warpdb::VecQ8Header hdr{sc, on, 0ULL};
+            std::memcpy(pv.vec_raw.data(), &hdr, sizeof(hdr));
+            std::memcpy(pv.vec_raw.data() + sizeof(hdr), raw.data(), raw.size());
+            pv.fvec.resize(raw.size());
+            warpdb::decode_vec_row_to_f32(pv.vec_raw.data(), warpdb::VecElem::Q8_0, pv.vec_dim, pv.fvec.data());
+            return pv;
+        }
+        if (wt == "vec_b1_b64") {
+            pv.dtype = warpdb::WarpType::FIXED_VEC;
+            pv.vec_elem = warpdb::VecElem::B1;
+            if (!v.has("b64") || !v.at("b64").is_string() || !v.has("dim")) {
+                throw std::runtime_error("Missing b64 or dim in vec_b1_b64");
+            }
+            int32_t d = static_cast<int32_t>(v.at("dim").as_int());
+            if (d <= 0 || d > warpdb::kMaxVecDim) throw std::runtime_error("Invalid dim in vec_b1_b64");
+            std::string raw = decode_base64_bytes(v.at("b64").sval);
+            size_t need = warpdb::vec_row_bytes(warpdb::VecElem::B1, d);
+            if (raw.size() < static_cast<size_t>((d + 7) / 8) || raw.size() > need) {
+                throw std::runtime_error("Invalid byte length in vec_b1_b64");
+            }
+            pv.vec_dim = d;
+            pv.vec_raw.assign(need, 0);
+            std::memcpy(pv.vec_raw.data(), raw.data(), raw.size());
+            pv.fvec.resize(static_cast<size_t>(d));
+            warpdb::decode_vec_row_to_f32(pv.vec_raw.data(), warpdb::VecElem::B1, d, pv.fvec.data());
+            return pv;
+        }
         throw std::runtime_error("Unsupported typed parameter kind: " + wt);
+    }
+    if (v.is_array()) {
+        if (v.arr.empty() || v.arr.size() > static_cast<size_t>(warpdb::kMaxVecDim)) {
+            throw std::runtime_error("Vector JSON parameter array length out of range");
+        }
+        pv.dtype = warpdb::WarpType::FIXED_VEC;
+        pv.vec_elem = warpdb::VecElem::F32;
+        pv.vec_dim = static_cast<int32_t>(v.arr.size());
+        pv.fvec.resize(v.arr.size());
+        for (size_t i = 0; i < v.arr.size(); ++i) {
+            pv.fvec[i] = static_cast<float>(v.arr[i].as_double());
+        }
+        pv.vec_raw.resize(v.arr.size() * 4u);
+        std::memcpy(pv.vec_raw.data(), pv.fvec.data(), pv.vec_raw.size());
+        return pv;
     }
     throw std::runtime_error("Unsupported parameter JSON value type");
 }
@@ -1314,7 +1602,11 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_SPILL_V2 |
            WARPDB_CAP_CLOUD_WRITE |
            WARPDB_CAP_ICEBERG_REST |
-           WARPDB_CAP_FAST_REGEX;
+           WARPDB_CAP_FAST_REGEX |
+           WARPDB_CAP_UPSERT |
+           WARPDB_CAP_FTS_BM25 |
+           WARPDB_CAP_VEC_QUANT |
+           WARPDB_CAP_HYBRID_RRF;
 }
 
 warpdb_session_t* warpdb_open(

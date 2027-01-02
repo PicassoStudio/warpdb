@@ -22,7 +22,7 @@ else
   DL_LIB := -ldl
 endif
 
-CORE_SRCS := cpp/src/alp_codec.cpp cpp/src/fsst_codec.cpp cpp/src/ivfpq_index.cpp cpp/src/warp_regex.cpp cpp/src/storage.cpp cpp/src/v4_storage.cpp cpp/src/http_io.cpp cpp/src/csv_io.cpp cpp/src/parquet_io.cpp cpp/src/json_io.cpp cpp/src/lakehouse_io.cpp cpp/src/parser.cpp cpp/src/auto_param.cpp cpp/src/planner.cpp \
+CORE_SRCS := cpp/src/alp_codec.cpp cpp/src/fsst_codec.cpp cpp/src/fts_index.cpp cpp/src/ivfpq_index.cpp cpp/src/retrieval_exec.cpp cpp/src/warp_regex.cpp cpp/src/storage.cpp cpp/src/v4_storage.cpp cpp/src/http_io.cpp cpp/src/csv_io.cpp cpp/src/parquet_io.cpp cpp/src/json_io.cpp cpp/src/lakehouse_io.cpp cpp/src/parser.cpp cpp/src/auto_param.cpp cpp/src/planner.cpp \
 	cpp/src/codegen_core.cpp cpp/src/codegen_expr.cpp cpp/src/codegen_join.cpp cpp/src/codegen_agg.cpp cpp/src/codegen_stage.cpp cpp/src/codegen_cuda.cpp \
 	cpp/src/mmap_cache.cpp cpp/src/jit_backend.cpp cpp/src/cuda_backend.cpp \
 	cpp/src/runtime_catalog.cpp cpp/src/runtime_exec.cpp cpp/src/runtime_ddl.cpp cpp/src/runtime_dml.cpp cpp/src/runtime_eval.cpp

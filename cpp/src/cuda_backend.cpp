@@ -1,6 +1,7 @@
 #include "warpdb/cuda_backend.hpp"
 #include "warpdb/alp_codec.hpp"
 #include "warpdb/fsst_codec.hpp"
+#include "warpdb/vec_simd.hpp"
 #include "warpdb/german_string.hpp"
 #include "warpdb/runtime_internal.hpp"
 
@@ -368,6 +369,11 @@ int32_t ensure_col_binding(
             return -1;
         }
         cb.is_list_f32 = true;
+    } else if (cm->dtype == WarpType::FIXED_VEC) {
+        if (!allow_list_f32 || cm->vec_dim <= 0 || cm->phys_encoding != PhysEncoding::RAW) return -1;
+        cb.is_fixed_vec = true;
+        cb.vec_elem = cm->vec_elem;
+        cb.vec_dim = cm->vec_dim;
     } else if (cm->dtype == WarpType::GERMAN_STRING) {
         if (!allow_german_str ||
             (cm->phys_encoding != PhysEncoding::RAW && cm->phys_encoding != PhysEncoding::STR_FSST)) {
@@ -473,9 +479,28 @@ bool certify_expr(
     }
 }
 
-bool extract_const_float_vec(const ExprIRPtr& arg, std::vector<float>& out) {
-    if (!arg || arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
-    if (arg->args.size() < 16 || arg->args.size() > 4096) return false;
+bool extract_const_float_vec(
+    const ExprIRPtr& arg,
+    const std::map<int32_t, ParamValue>& raw_params,
+    std::vector<float>& out) {
+    if (!arg) return false;
+    if (arg->kind == ExprIR::Kind::Param) {
+        auto pit = raw_params.find(arg->param_index);
+        if (pit == raw_params.end() || pit->second.is_null) return false;
+        const auto& pv = pit->second;
+        if (pv.fvec.size() >= 16 && pv.fvec.size() <= 16384) {
+            out = pv.fvec;
+            return true;
+        }
+        if (pv.dtype == WarpType::FIXED_VEC && pv.vec_dim >= 16 && pv.vec_dim <= 16384 && !pv.vec_raw.empty()) {
+            out.resize(static_cast<size_t>(pv.vec_dim));
+            decode_vec_row_to_f32(pv.vec_raw.data(), pv.vec_elem, pv.vec_dim, out.data());
+            return true;
+        }
+        return false;
+    }
+    if (arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
+    if (arg->args.size() < 16 || arg->args.size() > 16384) return false;
     out.clear();
     out.reserve(arg->args.size());
     for (const auto& el : arg->args) {
@@ -593,6 +618,7 @@ bool certify_group_keys(
 
 bool match_vec_score_expr(
     const ExprIRPtr& e,
+    const std::map<int32_t, ParamValue>& raw_params,
     std::string& out_metric,
     VecScoreMode& out_mode,
     ExprIRPtr& out_col_arg,
@@ -624,13 +650,13 @@ bool match_vec_score_expr(
     if (!inner || inner->kind != ExprIR::Kind::NestedFunc || inner->args.size() != 2) return false;
     if (inner->op != "VEC_DOT" && inner->op != "VEC_L2" && inner->op != "VEC_COSINE") return false;
     if (inner->args[0] && inner->args[0]->kind == ExprIR::Kind::ColRef &&
-        extract_const_float_vec(inner->args[1], out_qvec)) {
+        extract_const_float_vec(inner->args[1], raw_params, out_qvec)) {
         out_col_arg = inner->args[0];
         out_metric = inner->op;
         return true;
     }
     if (inner->args[1] && inner->args[1]->kind == ExprIR::Kind::ColRef &&
-        extract_const_float_vec(inner->args[0], out_qvec)) {
+        extract_const_float_vec(inner->args[0], raw_params, out_qvec)) {
         out_col_arg = inner->args[1];
         out_metric = inner->op;
         return true;
@@ -875,8 +901,8 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
     const QueryPlan& plan,
     const std::map<int32_t, ParamValue>& raw_params,
     GpuMode mode,
-    bool /*is_unified_ats*/,
-    uint64_t /*gpu_mem_budget*/) {
+    bool is_unified_ats,
+    uint64_t gpu_mem_budget) {
     if (mode == GpuMode::Off) return std::nullopt;
     if (!plan.probe_table || plan.probe_table->is_virtual || plan.probe_table->needs_v4_materialize()) {
         return std::nullopt;
@@ -903,12 +929,26 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
             VecScoreMode vmode = VecScoreMode::Raw;
             ExprIRPtr col_arg;
             std::vector<float> qvec;
-            if (match_vec_score_expr(sc_expr, vmetric, vmode, col_arg, qvec) &&
+            if (match_vec_score_expr(sc_expr, raw_params, vmetric, vmode, col_arg, qvec) &&
                 col_arg && col_arg->table_slot == 0) {
                 const auto& vcm_check = plan.probe_table->columns[static_cast<size_t>(col_arg->col_index)];
                 int64_t dim = static_cast<int64_t>(qvec.size());
-                if (!(vcm_check.has_nulls && ob.nulls_first) &&
-                    (forced || (probe_rows * dim >= 100000LL * 64LL))) {
+                uint64_t row_b = (vcm_check.dtype == WarpType::FIXED_VEC)
+                                     ? static_cast<uint64_t>(vec_row_bytes(vcm_check.vec_elem, vcm_check.vec_dim))
+                                     : static_cast<uint64_t>(dim) * 4ULL;
+                uint64_t work_bytes = static_cast<uint64_t>(std::max<int64_t>(0, probe_rows)) * row_b;
+                bool dim_ok = (vcm_check.dtype != WarpType::FIXED_VEC) || (vcm_check.vec_dim == static_cast<int32_t>(dim));
+                bool cost_ok = false;
+                if (forced) {
+                    cost_ok = true;
+                } else if (is_unified_ats) {
+                    cost_ok = (work_bytes >= 8ULL * 1024ULL * 1024ULL) || (probe_rows * dim >= 4000000LL);
+                } else {
+                    bool fits_budget = (gpu_mem_budget == 0ULL) || (work_bytes <= gpu_mem_budget / 2ULL);
+                    cost_ok = fits_budget &&
+                              ((work_bytes >= 32ULL * 1024ULL * 1024ULL) || (probe_rows * dim >= 32000000LL));
+                }
+                if (dim_ok && !(vcm_check.has_nulls && ob.nulls_first) && cost_ok) {
                     CudaPlanSpec spec;
                     spec.kind = CudaOpKind::VecTopK;
                     spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
@@ -946,6 +986,9 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
                         spec.vec_topk.query_vec = std::move(qvec);
                         spec.vec_topk.query_inv_norm = (qn2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(qn2)) : 0.0f;
                         spec.vec_topk.dim = static_cast<int32_t>(dim);
+                        spec.vec_topk.is_fixed_vec = (vcm_check.dtype == WarpType::FIXED_VEC);
+                        spec.vec_topk.vec_elem = vcm_check.vec_elem;
+                        spec.vec_topk.row_bytes = static_cast<int32_t>(row_b);
                         spec.vec_topk.top_k = static_cast<int32_t>(*plan.limit + plan.offset);
                         spec.vec_topk.desc = ob.desc;
                         spec.vec_topk.score_out_idx = ob.col_index;
@@ -2104,8 +2147,17 @@ struct CudaJitBackend::Impl {
             std::min<int64_t>(std::max<int64_t>(1, (n_rows + 7) / 8),
                               static_cast<int64_t>(dev_info.sm_count) * 4LL));
 
-        TempDevBuf d_qvec(&cu, static_cast<size_t>(vt.dim) * sizeof(float));
-        cu.cuMemcpyHtoDAsync(d_qvec.ptr, vt.query_vec.data(), d_qvec.bytes, cu_stream);
+        std::vector<uint8_t> encoded_q;
+        size_t q_upload_bytes = static_cast<size_t>(vt.dim) * sizeof(float);
+        const void* q_upload_ptr = vt.query_vec.data();
+        if (vt.is_fixed_vec && vt.vec_elem != VecElem::F32) {
+            encoded_q.assign(static_cast<size_t>(vt.row_bytes), 0U);
+            encode_f32_to_vec_row(vt.query_vec.data(), vt.vec_elem, vt.dim, encoded_q.data());
+            q_upload_ptr = encoded_q.data();
+            q_upload_bytes = encoded_q.size();
+        }
+        TempDevBuf d_qvec(&cu, q_upload_bytes);
+        cu.cuMemcpyHtoDAsync(d_qvec.ptr, q_upload_ptr, d_qvec.bytes, cu_stream);
 
         TempDevBuf d_rgs(&cu, plan.zone_maps.active_rg_indices.size() * sizeof(int32_t));
         if (!plan.zone_maps.active_rg_indices.empty()) {
@@ -2163,13 +2215,24 @@ struct CudaJitBackend::Impl {
         cands.reserve(total_cands);
         const auto& vcb = spec.cols[static_cast<size_t>(vt.vec_col_bind)];
         const auto& vhc = bound.tables[0].cols[static_cast<size_t>(vcb.col_index)];
-        const auto* v_offs = static_cast<const int32_t*>(vhc.data);
-        const auto* v_ch0 = static_cast<const float*>(vhc.children[0].data);
+        const auto* v_offs = vt.is_fixed_vec ? nullptr : static_cast<const int32_t*>(vhc.data);
+        const auto* v_ch0 = vt.is_fixed_vec ? nullptr : static_cast<const float*>(vhc.children[0].data);
+        const auto* v_raw = vt.is_fixed_vec ? static_cast<const uint8_t*>(vhc.data) : nullptr;
+        const int32_t m_id = (vt.metric == "VEC_L2") ? 1 : ((vt.metric == "VEC_DOT") ? 2 : 0);
 
         for (size_t i = 0; i < total_cands; ++i) {
             int64_t r = h_rids[i];
             if (r < 0 || r >= n_rows) continue;
-            double exact_sc = recompute_exact_vec_score(vt.metric, vt.score_mode, v_ch0 + v_offs[r], vt.query_vec, vt.dim);
+            double exact_sc = 0.0;
+            if (vt.is_fixed_vec) {
+                exact_sc = score_fixed_vec_row(
+                    v_raw + static_cast<size_t>(r) * static_cast<size_t>(vt.row_bytes),
+                    static_cast<const uint8_t*>(q_upload_ptr), vt.vec_elem, vt.dim, m_id);
+                if (vt.metric == "VEC_DOT" && vt.score_mode == VecScoreMode::NegDot) exact_sc = -exact_sc;
+                if (vt.metric == "VEC_COSINE" && vt.score_mode == VecScoreMode::OneMinusCosine) exact_sc = 1.0 - exact_sc;
+            } else {
+                exact_sc = recompute_exact_vec_score(vt.metric, vt.score_mode, v_ch0 + v_offs[r], vt.query_vec, vt.dim);
+            }
             if (!std::isnan(exact_sc)) cands.push_back({exact_sc, r, i});
         }
         // If vector column can contain NULLs and non-NULL winners < top_k, fall back to CPU
@@ -3295,6 +3358,300 @@ std::optional<std::vector<IvfPqCandidate>> CudaJitBackend::search_ivfpq_gpu(
     } catch (const std::exception& ex) {
         if (std::string_view(ex.what()) == "Query cancelled") throw;
         return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<double, int64_t>>> CudaJitBackend::search_fixed_vec_gpu(
+    const uint8_t* raw_vec_data,
+    size_t raw_vec_bytes,
+    VecElem vec_elem,
+    int32_t dim,
+    const uint8_t* valid,
+    const uint64_t* tombstone,
+    int64_t n_rows,
+    const float* query_f32,
+    AnnMetric metric,
+    int32_t top_k,
+    bool use_cache,
+    volatile uint32_t* cancel_flag,
+    double* out_compile_ms,
+    bool* out_cache_hit) {
+    if (!raw_vec_data || !query_f32 || dim <= 0 || n_rows <= 0 || top_k <= 0 || top_k > 256) {
+        return std::nullopt;
+    }
+    const size_t rb = vec_row_bytes(vec_elem, dim);
+    if (rb == 0 || static_cast<uint64_t>(n_rows) * rb > raw_vec_bytes) return std::nullopt;
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    try {
+        impl_->ensure_initialized_locked();
+        Impl::CtxGuard cg(impl_->cu, impl_->cu_ctx);
+
+        // Build synthetic single-column CudaPlanSpec to reuse the unified FTLC 0.6.1 PTX emitter!
+        CudaPlanSpec spec;
+        spec.kind = CudaOpKind::VecTopK;
+        spec.probe_has_tombstone = (tombstone != nullptr);
+        CudaColBinding cb;
+        cb.table_slot = 0;
+        cb.col_index = 0;
+        cb.dtype = WarpType::FIXED_VEC;
+        cb.phys = PhysEncoding::RAW;
+        cb.has_nulls = (valid != nullptr);
+        cb.is_fixed_vec = true;
+        cb.vec_elem = vec_elem;
+        cb.vec_dim = dim;
+        spec.cols.push_back(cb);
+        spec.col_key_to_bind[0ULL] = 0;
+
+        double qn2 = 0.0;
+        for (int32_t d = 0; d < dim; ++d) qn2 += static_cast<double>(query_f32[d]) * static_cast<double>(query_f32[d]);
+        spec.vec_topk.metric = (metric == AnnMetric::L2) ? "VEC_L2"
+                                                         : (metric == AnnMetric::InnerProduct ? "VEC_DOT" : "VEC_COSINE");
+        spec.vec_topk.score_mode = VecScoreMode::Raw;
+        spec.vec_topk.vec_col_bind = 0;
+        spec.vec_topk.query_vec.assign(query_f32, query_f32 + dim);
+        spec.vec_topk.query_inv_norm = (qn2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(qn2)) : 0.0f;
+        spec.vec_topk.dim = dim;
+        spec.vec_topk.row_bytes = static_cast<int32_t>(rb);
+        spec.vec_topk.is_fixed_vec = true;
+        spec.vec_topk.vec_elem = vec_elem;
+        spec.vec_topk.sm_arch = impl_->dev_info.sm_arch;
+        spec.vec_topk.top_k = top_k;
+        spec.vec_topk.desc = (metric != AnnMetric::L2);
+
+        QueryPlan dummy_plan;
+        CudaCodegenResult cgr = generate_cuda_kernel(spec, dummy_plan);
+        double comp_ms = 0.0;
+        bool chit = false;
+        Impl::LoadedMod& lmod = impl_->get_or_compile_mod_locked(cgr, use_cache, comp_ms, chit);
+        if (out_compile_ms) *out_compile_ms = comp_ms;
+        if (out_cache_hit) *out_cache_hit = chit;
+
+        std::vector<uint8_t> encoded_q(rb, 0U);
+        encode_f32_to_vec_row(query_f32, vec_elem, dim, encoded_q.data());
+
+        const unsigned int grid_x = static_cast<unsigned int>(
+            std::min<int64_t>(std::max<int64_t>(1, (n_rows + 7) / 8),
+                              static_cast<int64_t>(impl_->dev_info.sm_count) * 4LL));
+        const size_t total_cands = static_cast<size_t>(grid_x) * static_cast<size_t>(top_k);
+
+        CUdeviceptr d_vecs = impl_->map_ro_buffer_locked(raw_vec_data, raw_vec_bytes);
+        CUdeviceptr d_valid = valid ? impl_->map_ro_buffer_locked(valid, static_cast<size_t>(n_rows)) : 0;
+        CUdeviceptr d_tomb = tombstone
+            ? impl_->map_ro_buffer_locked(tombstone, static_cast<size_t>((n_rows + 63) / 64) * 8)
+            : 0;
+
+        Impl::TempDevBuf d_q(&impl_->cu, encoded_q.size());
+        impl_->cu.cuMemcpyHtoDAsync(d_q.ptr, encoded_q.data(), d_q.bytes, impl_->cu_stream);
+        Impl::TempDevBuf d_scores(&impl_->cu, total_cands * sizeof(float));
+        Impl::TempDevBuf d_rids(&impl_->cu, total_cands * sizeof(int64_t));
+
+        Impl::PackedColParamArgs store;
+        store.reserve_for(16, 0);
+        std::vector<void*> kargs;
+        store.push_dptr(kargs, d_vecs);
+        if (valid) store.push_dptr(kargs, d_valid);
+        store.push_i64(kargs, n_rows);
+        store.push_dptr(kargs, 0); // active_rgs = nullptr
+        store.push_i32(kargs, 0);  // n_active_rgs = 0
+        store.push_i64(kargs, n_rows);
+        if (tombstone) store.push_dptr(kargs, d_tomb);
+        store.push_dptr(kargs, impl_->dev_cancel);
+        store.push_dptr(kargs, d_q.ptr);
+        store.push_f32(kargs, spec.vec_topk.query_inv_norm);
+        store.push_i32(kargs, dim);
+        store.push_i32(kargs, top_k);
+        store.push_dptr(kargs, d_scores.ptr);
+        store.push_dptr(kargs, d_rids.ptr);
+
+        if (impl_->host_cancel) *impl_->host_cancel = (cancel_flag && *cancel_flag != 0u) ? 1u : 0u;
+        CUresult lr = impl_->cu.cuLaunchKernel(lmod.main_fn, grid_x, 1, 1, 256, 1, 1, 0, impl_->cu_stream, kargs.data(), nullptr);
+        if (lr != kCudaSuccess) return std::nullopt;
+
+        std::vector<float> h_scores(total_cands, 0.0f);
+        std::vector<int64_t> h_rids(total_cands, -1);
+        impl_->cu.cuMemcpyDtoHAsync(h_scores.data(), d_scores.ptr, d_scores.bytes, impl_->cu_stream);
+        impl_->cu.cuMemcpyDtoHAsync(h_rids.data(), d_rids.ptr, d_rids.bytes, impl_->cu_stream);
+        impl_->wait_stream_cancellable_locked(cancel_flag);
+
+        int32_t m_id = (metric == AnnMetric::L2) ? 1 : (metric == AnnMetric::InnerProduct ? 2 : 0);
+        std::vector<std::pair<double, int64_t>> out;
+        out.reserve(total_cands);
+        for (size_t i = 0; i < total_cands; ++i) {
+            int64_t r = h_rids[i];
+            if (r < 0 || r >= n_rows) continue;
+            double raw = score_fixed_vec_row(raw_vec_data + static_cast<size_t>(r) * rb, encoded_q.data(), vec_elem, dim, m_id);
+            double sim = (metric == AnnMetric::L2) ? (-raw) : raw;
+            if (!std::isnan(sim)) out.emplace_back(sim, r);
+        }
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        if (static_cast<int32_t>(out.size()) > top_k) out.resize(static_cast<size_t>(top_k));
+        return out;
+    } catch (const std::exception& ex) {
+        if (std::string_view(ex.what()) == "Query cancelled") throw;
+        return std::nullopt;
+    }
+}
+
+bool CudaJitBackend::encode_ivfpq_gpu(
+    const float* vecs_f32,
+    size_t n_live,
+    uint32_t dim,
+    const float* centroids,
+    uint32_t nlist,
+    const float* codebooks,
+    uint32_t pq_m,
+    uint32_t pq_ksub,
+    bool norm_cosine,
+    std::vector<uint32_t>& out_row_list,
+    std::vector<uint8_t>& out_row_codes) {
+    if (!vecs_f32 || !centroids || !codebooks || n_live == 0 || dim == 0 || nlist == 0 || pq_m == 0 || pq_ksub == 0) {
+        return false;
+    }
+    const uint32_t dsub = dim / pq_m;
+    if (dsub == 0 || static_cast<size_t>(pq_ksub) * dsub * sizeof(float) > 32768ULL) return false;
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    try {
+        impl_->ensure_initialized_locked();
+        Impl::CtxGuard cg(impl_->cu, impl_->cu_ctx);
+
+        // Kernel 1: warp_gpu_kmeans_assign (1 thread per vector for coarse centroid assignment)
+        // Kernel 2: warp_gpu_pq_encode (2D grid (tiles, pq_m) with __shared__ subspace codebook)
+        std::ostringstream ks1;
+        ks1 << "typedef unsigned int wu32;\n"
+            << "typedef unsigned long long wu64;\n"
+            << "extern \"C\" __global__ void warp_gpu_kmeans_assign(\n"
+            << "    const float* __restrict__ vecs,\n"
+            << "    const float* __restrict__ centroids,\n"
+            << "    wu64 n_live, wu32 dim, wu32 nlist, wu32 norm_cos,\n"
+            << "    wu32* __restrict__ out_list) {\n"
+            << "    wu64 i = (wu64)blockIdx.x * (wu64)blockDim.x + (wu64)threadIdx.x;\n"
+            << "    if (i >= n_live) return;\n"
+            << "    const float* x = vecs + i * (wu64)dim;\n"
+            << "    float inv_n = 1.0f;\n"
+            << "    if (norm_cos != 0u) {\n"
+            << "        float n2 = 0.0f;\n"
+            << "        for (wu32 d = 0u; d < dim; ++d) n2 += x[d] * x[d];\n"
+            << "        if (n2 > 0.0f) inv_n = rsqrtf(n2);\n"
+            << "    }\n"
+            << "    wu32 best_c = 0u;\n"
+            << "    float best_d = 3.402823466e+38f;\n"
+            << "    for (wu32 c = 0u; c < nlist; ++c) {\n"
+            << "        const float* cc = centroids + (wu64)c * (wu64)dim;\n"
+            << "        float d2 = 0.0f;\n"
+            << "        for (wu32 d = 0u; d < dim; ++d) { float df = x[d] * inv_n - cc[d]; d2 = fmaf(df, df, d2); }\n"
+            << "        if (d2 < best_d) { best_d = d2; best_c = c; }\n"
+            << "    }\n"
+            << "    out_list[i] = best_c;\n"
+            << "}\n";
+
+        const size_t cb_elems = static_cast<size_t>(pq_ksub) * static_cast<size_t>(dsub);
+        std::ostringstream ks2;
+        ks2 << "typedef unsigned char wu8;\n"
+            << "typedef unsigned int wu32;\n"
+            << "typedef unsigned long long wu64;\n"
+            << "extern \"C\" __global__ void warp_gpu_pq_encode(\n"
+            << "    const float* __restrict__ vecs,\n"
+            << "    const float* __restrict__ centroids,\n"
+            << "    const float* __restrict__ codebooks,\n"
+            << "    const wu32* __restrict__ row_list,\n"
+            << "    wu64 n_live, wu32 dim, wu32 pq_m, wu32 pq_ksub, wu32 dsub, wu32 norm_cos,\n"
+            << "    wu8* __restrict__ out_codes) {\n"
+            << "    __shared__ float s_cb[" << cb_elems << "];\n"
+            << "    const wu32 m = blockIdx.y;\n"
+            << "    const float* g_cb = codebooks + (wu64)m * (wu64)pq_ksub * (wu64)dsub;\n"
+            << "    for (wu32 t = threadIdx.x; t < (wu32)" << cb_elems << "u; t += blockDim.x) s_cb[t] = g_cb[t];\n"
+            << "    __syncthreads();\n"
+            << "    wu64 i = (wu64)blockIdx.x * (wu64)blockDim.x + (wu64)threadIdx.x;\n"
+            << "    if (i >= n_live) return;\n"
+            << "    const float* x = vecs + i * (wu64)dim;\n"
+            << "    float inv_n = 1.0f;\n"
+            << "    if (norm_cos != 0u) {\n"
+            << "        float n2 = 0.0f;\n"
+            << "        for (wu32 d = 0u; d < dim; ++d) n2 += x[d] * x[d];\n"
+            << "        if (n2 > 0.0f) inv_n = rsqrtf(n2);\n"
+            << "    }\n"
+            << "    const float* cc = centroids + (wu64)row_list[i] * (wu64)dim;\n"
+            << "    const wu32 off = m * dsub;\n"
+            << "    wu32 best_q = 0u;\n"
+            << "    float best_d = 3.402823466e+38f;\n"
+            << "    for (wu32 q = 0u; q < pq_ksub; ++q) {\n"
+            << "        const float* cb = s_cb + q * dsub;\n"
+            << "        float d2 = 0.0f;\n"
+            << "        for (wu32 j = 0u; j < dsub; ++j) {\n"
+            << "            float r = x[off + j] * inv_n - cc[off + j] - cb[j];\n"
+            << "            d2 = fmaf(r, r, d2);\n"
+            << "        }\n"
+            << "        if (d2 < best_d) { best_d = d2; best_q = q; }\n"
+            << "    }\n"
+            << "    out_codes[i * (wu64)pq_m + (wu64)m] = (wu8)best_q;\n"
+            << "}\n";
+
+        CudaCodegenResult c1{ks1.str(), "warp_gpu_kmeans_assign", {}, "ivfpq_kma"};
+        CudaCodegenResult c2{ks2.str(), "warp_gpu_pq_encode", {}, "ivfpq_pqe_" + std::to_string(cb_elems)};
+        double cm1 = 0.0, cm2 = 0.0;
+        bool ch1 = false, ch2 = false;
+        Impl::LoadedMod& m1 = impl_->get_or_compile_mod_locked(c1, true, cm1, ch1);
+        Impl::LoadedMod& m2 = impl_->get_or_compile_mod_locked(c2, true, cm2, ch2);
+
+        CUdeviceptr d_vecs = impl_->map_ro_buffer_locked(vecs_f32, n_live * dim * sizeof(float));
+        Impl::TempDevBuf d_cent(&impl_->cu, static_cast<size_t>(nlist) * dim * sizeof(float));
+        Impl::TempDevBuf d_cb(&impl_->cu, static_cast<size_t>(pq_m) * pq_ksub * dsub * sizeof(float));
+        Impl::TempDevBuf d_list(&impl_->cu, n_live * sizeof(uint32_t));
+        Impl::TempDevBuf d_codes(&impl_->cu, n_live * pq_m);
+
+        impl_->cu.cuMemcpyHtoDAsync(d_cent.ptr, centroids, d_cent.bytes, impl_->cu_stream);
+        impl_->cu.cuMemcpyHtoDAsync(d_cb.ptr, codebooks, d_cb.bytes, impl_->cu_stream);
+
+        unsigned int gx = static_cast<unsigned int>((n_live + 255ULL) / 256ULL);
+        uint32_t ncos = norm_cosine ? 1u : 0u;
+        {
+            Impl::PackedColParamArgs s1;
+            s1.reserve_for(8, 0);
+            std::vector<void*> a1;
+            s1.push_dptr(a1, d_vecs);
+            s1.push_dptr(a1, d_cent.ptr);
+            s1.push_u64(a1, static_cast<uint64_t>(n_live));
+            s1.push_u32(a1, dim);
+            s1.push_u32(a1, nlist);
+            s1.push_u32(a1, ncos);
+            s1.push_dptr(a1, d_list.ptr);
+            if (impl_->cu.cuLaunchKernel(m1.main_fn, gx, 1, 1, 256, 1, 1, 0, impl_->cu_stream, a1.data(), nullptr) != kCudaSuccess) {
+                return false;
+            }
+        }
+        {
+            Impl::PackedColParamArgs s2;
+            s2.reserve_for(12, 0);
+            std::vector<void*> a2;
+            s2.push_dptr(a2, d_vecs);
+            s2.push_dptr(a2, d_cent.ptr);
+            s2.push_dptr(a2, d_cb.ptr);
+            s2.push_dptr(a2, d_list.ptr);
+            s2.push_u64(a2, static_cast<uint64_t>(n_live));
+            s2.push_u32(a2, dim);
+            s2.push_u32(a2, pq_m);
+            s2.push_u32(a2, pq_ksub);
+            s2.push_u32(a2, dsub);
+            s2.push_u32(a2, ncos);
+            s2.push_dptr(a2, d_codes.ptr);
+            if (impl_->cu.cuLaunchKernel(m2.main_fn, gx, pq_m, 1, 256, 1, 1, 0, impl_->cu_stream, a2.data(), nullptr) != kCudaSuccess) {
+                return false;
+            }
+        }
+
+        out_row_list.resize(n_live);
+        out_row_codes.resize(n_live * pq_m);
+        impl_->cu.cuMemcpyDtoHAsync(out_row_list.data(), d_list.ptr, d_list.bytes, impl_->cu_stream);
+        impl_->cu.cuMemcpyDtoHAsync(out_row_codes.data(), d_codes.ptr, d_codes.bytes, impl_->cu_stream);
+        impl_->wait_stream_cancellable_locked(nullptr);
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 

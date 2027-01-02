@@ -444,6 +444,10 @@ std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const s
     std::string cname = "s" + std::to_string(slot) + "_c" + std::to_string(col_index);
     const ColumnMeta* cm = col_meta_for(slot, col_index);
     if (!cm) return cname + "[" + idx + "]";
+    if (cm->dtype == WarpType::FIXED_VEC) {
+        size_t rb = vec_row_bytes(cm->vec_elem, cm->vec_dim);
+        return "(" + cname + " + static_cast<size_t>(" + idx + ") * " + std::to_string(rb) + "ULL)";
+    }
     if (cm->phys_encoding == PhysEncoding::CONSTANT) {
         if (cm->dtype == WarpType::FLOAT32) return "static_cast<float>(" + cpp_double_lit(cm->phys_base_d) + ")";
         if (cm->dtype == WarpType::FLOAT64) return cpp_double_lit(cm->phys_base_d);
@@ -2811,10 +2815,99 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     out_ref.elem_dt = edt;
                     return true;
                 };
+                // Zero-offset 64-bit fast path for flat FIXED_VEC<F32|F16|Q8_0|B1> columns
+                struct FixedVecRef {
+                    std::string pfx;
+                    std::string idx;
+                    std::string ok;
+                    VecElem elem = VecElem::F32;
+                    int32_t dim = 0;
+                    size_t stride = 0;
+                };
+                auto extract_fixed_vec_col = [&](const ExprIRPtr& arg, FixedVecRef& out_ref) -> bool {
+                    if (!arg || arg->kind != ExprIR::Kind::ColRef || slot_is_outer_nullable(arg->table_slot)) return false;
+                    const ColumnMeta* cm = col_meta_for(arg->table_slot, arg->col_index);
+                    if (!cm || cm->dtype != WarpType::FIXED_VEC || cm->vec_dim <= 0) return false;
+                    out_ref.pfx = "s" + std::to_string(arg->table_slot) + "_c" + std::to_string(arg->col_index);
+                    out_ref.idx = expr_row_idx(arg->table_slot, row_var_0, build_override_slot, build_override_idx);
+                    out_ref.ok = (cm->has_nulls && !cm->valid_file.empty()) ? ("(" + out_ref.pfx + "_v[" + out_ref.idx + "] != 0)") : "true";
+                    out_ref.elem = cm->vec_elem;
+                    out_ref.dim = cm->vec_dim;
+                    out_ref.stride = vec_row_bytes(cm->vec_elem, cm->vec_dim);
+                    return true;
+                };
+                FixedVecRef fv0, fv1;
+                bool is_fv0 = extract_fixed_vec_col(e->args[0], fv0);
+                bool is_fv1 = extract_fixed_vec_col(e->args[1], fv1);
+                if (is_fv0 || is_fv1) {
+                    const int32_t m_id = (e->op == "VEC_DOT") ? 2 : ((e->op == "VEC_L2") ? 1 : 0);
+                    if (is_fv0 && is_fv1) {
+                        std::string rv = fresh("fvd");
+                        std::string p0 = "(" + fv0.pfx + " + static_cast<size_t>(" + fv0.idx + ") * " + std::to_string(fv0.stride) + "ULL)";
+                        std::string p1 = "(" + fv1.pfx + " + static_cast<size_t>(" + fv1.idx + ") * " + std::to_string(fv1.stride) + "ULL)";
+                        int32_t qk = (fv1.elem == VecElem::F32) ? 6 : (fv1.elem == VecElem::Q8_0 ? 7 : (fv1.elem == VecElem::F16 ? 8 : 9));
+                        std::string ok = (fv0.ok == "true" && fv1.ok == "true") ? "true" : ("((" + fv0.ok + ") && (" + fv1.ok + "))");
+                        stmts.push_back("double " + rv + " = (" + ok + ") ? warp_fvec_score(" + p0 + ", " +
+                                        std::to_string(static_cast<int32_t>(fv0.elem)) + ", " + std::to_string(fv0.dim) + ", " +
+                                        p1 + ", " + std::to_string(qk) + ", " + std::to_string(m_id) + ") : 0.0;");
+                        return {rv, ok};
+                    }
+                    const FixedVecRef& fr = is_fv0 ? fv0 : fv1;
+                    const ExprIRPtr& other = is_fv0 ? e->args[1] : e->args[0];
+                    std::string row_p = "(" + fr.pfx + " + static_cast<size_t>(" + fr.idx + ") * " + std::to_string(fr.stride) + "ULL)";
+                    if (other && other->kind == ExprIR::Kind::Param && other->dtype == WarpType::FIXED_VEC) {
+                        std::string pname = "param_" + std::to_string(other->param_index);
+                        std::string rv = fresh("fvp");
+                        std::string call = "warp_fvec_score(" + row_p + ", " + std::to_string(static_cast<int32_t>(fr.elem)) + ", " +
+                                           std::to_string(fr.dim) + ", " + pname + ", " + pname + "_kind, " + std::to_string(m_id) + ")";
+                        stmts.push_back("double " + rv + " = (" + fr.ok + " && " + pname + " != nullptr) ? " + call + " : 0.0;");
+                        return {rv, fr.ok};
+                    }
+                    std::vector<double> qvals;
+                    if (extract_const_vec(other, qvals) && static_cast<int32_t>(qvals.size()) == fr.dim) {
+                        std::vector<float> qf(static_cast<size_t>(fr.dim));
+                        for (int32_t qi = 0; qi < fr.dim; ++qi) qf[static_cast<size_t>(qi)] = static_cast<float>(qvals[static_cast<size_t>(qi)]);
+                        std::vector<uint8_t> qraw(fr.stride, 0);
+                        encode_f32_to_vec_row(qf.data(), fr.elem, fr.dim, qraw.data());
+                        int32_t qk = (fr.elem == VecElem::F32) ? 6 : (fr.elem == VecElem::Q8_0 ? 7 : (fr.elem == VecElem::F16 ? 8 : 9));
+                        std::string qname = fresh("fvq");
+                        std::ostringstream qdecl;
+                        qdecl << "static constexpr alignas(16) uint8_t " << qname << "[" << qraw.size() << "] = {";
+                        for (size_t bi = 0; bi < qraw.size(); ++bi) {
+                            if (bi) qdecl << ",";
+                            qdecl << static_cast<unsigned>(qraw[bi]);
+                        }
+                        qdecl << "};";
+                        stmts.push_back(qdecl.str());
+                        std::string rv = fresh("fvc");
+                        std::string call = "warp_fvec_score(" + row_p + ", " + std::to_string(static_cast<int32_t>(fr.elem)) + ", " +
+                                           std::to_string(fr.dim) + ", " + qname + ", " + std::to_string(qk) + ", " + std::to_string(m_id) + ")";
+                        stmts.push_back("double " + rv + " = (" + fr.ok + ") ? " + call + " : 0.0;");
+                        return {rv, fr.ok};
+                    }
+                }
                 FlatVecRef f0, f1;
                 std::vector<double> qvals;
                 bool is_f0 = extract_flat_col(e->args[0], f0);
                 bool is_f1 = extract_flat_col(e->args[1], f1);
+                if (is_f0 && e->args[1] && e->args[1]->kind == ExprIR::Kind::Param && e->args[1]->dtype == WarpType::FIXED_VEC) {
+                    std::string pname = "param_" + std::to_string(e->args[1]->param_index);
+                    std::string v0 = fresh("vo"), vn = fresh("vn"), rv = fresh("vdp");
+                    stmts.push_back("int32_t " + v0 + " = " + f0.pfx + "[" + f0.idx + "]; int32_t " + vn + " = " + f0.pfx + "[" + f0.idx + " + 1] - " + v0 + ";");
+                    std::string fn = (e->op == "VEC_DOT") ? "warp_vec_dot_ptr<float>" : ((e->op == "VEC_L2") ? "warp_vec_l2_ptr<float>" : "warp_vec_cosine_ptr<float>");
+                    stmts.push_back("double " + rv + " = (" + f0.ok + " && " + pname + " != nullptr && " + pname + "_kind == 6) ? " +
+                                    fn + "(" + f0.pfx + "_ch0 + " + v0 + ", " + vn + ", reinterpret_cast<const float*>(" + pname + "), " + pname + "_dim) : 0.0;");
+                    return {rv, f0.ok};
+                }
+                if (is_f1 && e->args[0] && e->args[0]->kind == ExprIR::Kind::Param && e->args[0]->dtype == WarpType::FIXED_VEC) {
+                    std::string pname = "param_" + std::to_string(e->args[0]->param_index);
+                    std::string v0 = fresh("vo"), vn = fresh("vn"), rv = fresh("vdp");
+                    stmts.push_back("int32_t " + v0 + " = " + f1.pfx + "[" + f1.idx + "]; int32_t " + vn + " = " + f1.pfx + "[" + f1.idx + " + 1] - " + v0 + ";");
+                    std::string fn = (e->op == "VEC_DOT") ? "warp_vec_dot_ptr<float>" : ((e->op == "VEC_L2") ? "warp_vec_l2_ptr<float>" : "warp_vec_cosine_ptr<float>");
+                    stmts.push_back("double " + rv + " = (" + f1.ok + " && " + pname + " != nullptr && " + pname + "_kind == 6) ? " +
+                                    fn + "(" + f1.pfx + "_ch0 + " + v0 + ", " + vn + ", reinterpret_cast<const float*>(" + pname + "), " + pname + "_dim) : 0.0;");
+                    return {rv, f1.ok};
+                }
                 bool is_q0 = !is_f0 && extract_const_vec(e->args[0], qvals);
                 bool is_q1 = !is_f1 && !is_q0 && extract_const_vec(e->args[1], qvals);
 

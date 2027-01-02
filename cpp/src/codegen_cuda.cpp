@@ -89,6 +89,7 @@ std::string cu_zero_val(WarpType t) {
 
 std::string cu_phys_ptr_type(const CudaColBinding& cb) {
     if (cb.is_list_f32) return "const wi32* __restrict__";
+    if (cb.is_fixed_vec) return "const wu8* __restrict__";
     if (cb.is_german_str) return "const wu8* __restrict__";
     switch (cb.phys) {
         case PhysEncoding::CONSTANT: return "const wu8* __restrict__";
@@ -252,6 +253,10 @@ private:
     }
 
     void emit_prologue() {
+        if (spec_.kind == CudaOpKind::VecTopK && spec_.vec_topk.is_fixed_vec &&
+            spec_.vec_topk.vec_elem == VecElem::F16) {
+            out_ << "#include <cuda_fp16.h>\n";
+        }
         out_ << "typedef unsigned char wu8;\n"
              << "typedef signed char wi8;\n"
              << "typedef unsigned short wu16;\n"
@@ -1122,34 +1127,219 @@ private:
         }
         out_ << "            float _sc = init_bad;\n"
              << "            int _valid_row = 0;\n"
-             << "            if (_ok) {\n"
-             << "                wi32 _v0 = c" << vb << "[_r];\n"
-             << "                wi32 _vn = c" << vb << "[_r + 1] - _v0;\n"
-             << "                if (_vn == dim) {\n"
-             << "                    const float* __restrict__ _vp = c" << vb << "_ch0 + _v0;\n";
-        if (vt.metric == "VEC_DOT") {
-            out_ << "                    float _acc = 0.0f;\n"
-                 << "                    for (wi32 _d = lane; _d < dim; _d += 32) _acc += _vp[_d] * q_vec[_d];\n"
-                 << "                    for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
-                 << "                    _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_acc)" : "_acc") << ";\n";
-        } else if (vt.metric == "VEC_L2") {
-            out_ << "                    float _acc = 0.0f;\n"
-                 << "                    for (wi32 _d = lane; _d < dim; _d += 32) { float _df = _vp[_d] - q_vec[_d]; _acc += _df * _df; }\n"
-                 << "                    for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
-                 << "                    _sc = sqrtf(_acc);\n";
+             << "            if (_ok) {\n";
+        if (vt.is_fixed_vec) {
+            const int32_t rb = vt.row_bytes;
+            out_ << "                const wu8* __restrict__ _row = c" << vb << " + (wu64)_r * (wu64)" << rb << "ULL;\n";
+            if (vt.vec_elem == VecElem::Q8_0) {
+                const int32_t n_i4 = ((vt.dim + 15) & ~15) / 16;
+                out_ << "                const wu8* __restrict__ _qraw = (const wu8*)q_vec;\n"
+                     << "                const int4* __restrict__ _v4 = (const int4*)(_row + 16);\n"
+                     << "                const int4* __restrict__ _q4 = (const int4*)(_qraw + 16);\n"
+                     << "                wi32 _iacc = 0;\n"
+                     << "                for (wi32 _i = lane; _i < " << n_i4 << "; _i += 32) {\n"
+                     << "                    int4 _vv = _v4[_i];\n"
+                     << "                    int4 _qq = _q4[_i];\n"
+                     << "                    _iacc = __dp4a(_vv.x, _qq.x, _iacc);\n"
+                     << "                    _iacc = __dp4a(_vv.y, _qq.y, _iacc);\n"
+                     << "                    _iacc = __dp4a(_vv.z, _qq.z, _iacc);\n"
+                     << "                    _iacc = __dp4a(_vv.w, _qq.w, _iacc);\n"
+                     << "                }\n";
+                if (vt.sm_arch >= 80) {
+                    out_ << "                _iacc = __reduce_add_sync(0xffffffffu, _iacc);\n";
+                } else {
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) _iacc += __shfl_down_sync(0xffffffffu, _iacc, _o);\n";
+                }
+                out_ << "                float _sa = *(const float*)_row;\n"
+                     << "                float _sb = *(const float*)_qraw;\n"
+                     << "                float _cos = (float)_iacc * _sa * _sb;\n";
+                if (vt.metric == "VEC_COSINE") {
+                    out_ << "                _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+                } else {
+                    out_ << "                float _na = *(const float*)(_row + 4);\n"
+                         << "                float _nb = *(const float*)(_qraw + 4);\n"
+                         << "                if (_na <= 0.0f) _na = 1.0f;\n"
+                         << "                if (_nb <= 0.0f) _nb = 1.0f;\n"
+                         << "                float _dot = _cos * _na * _nb;\n";
+                    if (vt.metric == "VEC_DOT") {
+                        out_ << "                _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_dot)" : "_dot") << ";\n";
+                    } else {
+                        out_ << "                float _d2 = _na * _na + _nb * _nb - 2.0f * _dot;\n"
+                             << "                _sc = sqrtf(_d2 > 0.0f ? _d2 : 0.0f);\n";
+                    }
+                }
+                out_ << "                if (_sc == _sc) _valid_row = 1;\n";
+            } else if (vt.vec_elem == VecElem::B1) {
+                const int32_t n_u4 = (((vt.dim + 63) / 64 + 1) & ~1) / 2;
+                out_ << "                const uint4* __restrict__ _v4 = (const uint4*)_row;\n"
+                     << "                const uint4* __restrict__ _q4 = (const uint4*)q_vec;\n"
+                     << "                wu32 _ham = 0u;\n"
+                     << "                for (wi32 _i = lane; _i < " << n_u4 << "; _i += 32) {\n"
+                     << "                    uint4 _vv = _v4[_i];\n"
+                     << "                    uint4 _qq = _q4[_i];\n"
+                     << "                    _ham += __popc(_vv.x ^ _qq.x) + __popc(_vv.y ^ _qq.y)\n"
+                     << "                          + __popc(_vv.z ^ _qq.z) + __popc(_vv.w ^ _qq.w);\n"
+                     << "                }\n";
+                if (vt.sm_arch >= 80) {
+                    out_ << "                _ham = __reduce_add_sync(0xffffffffu, _ham);\n";
+                } else {
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) _ham += __shfl_down_sync(0xffffffffu, _ham, _o);\n";
+                }
+                if (vt.metric == "VEC_L2") {
+                    out_ << "                _sc = sqrtf((float)_ham);\n";
+                } else {
+                    out_ << "                float _cos = 1.0f - (2.0f * (float)_ham) / (float)dim;\n";
+                    if (vt.metric == "VEC_DOT") {
+                        out_ << "                float _dot = (float)dim - 2.0f * (float)_ham;\n"
+                             << "                _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_dot)" : "_dot") << ";\n";
+                    } else {
+                        out_ << "                _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+                    }
+                }
+                out_ << "                _valid_row = 1;\n";
+            } else if (vt.vec_elem == VecElem::F16) {
+                const bool use_f4 = ((vt.dim & 7) == 0);
+                out_ << "                const __half* __restrict__ _vp = (const __half*)_row;\n"
+                     << "                const __half* __restrict__ _qp = (const __half*)q_vec;\n";
+                if (vt.metric == "VEC_DOT") {
+                    out_ << "                float _acc = 0.0f;\n";
+                    if (use_f4) {
+                        out_ << "                const float4* __restrict__ _vp4 = (const float4*)_row;\n"
+                             << "                const float4* __restrict__ _qp4 = (const float4*)q_vec;\n"
+                             << "                wi32 _n4 = dim >> 3;\n"
+                             << "                for (wi32 _i = lane; _i < _n4; _i += 32) {\n"
+                             << "                    float4 _a = _vp4[_i]; float4 _b = _qp4[_i];\n"
+                             << "                    const __half2* _ah = (const __half2*)&_a;\n"
+                             << "                    const __half2* _bh = (const __half2*)&_b;\n"
+                             << "                    for (int _j = 0; _j < 4; ++_j) {\n"
+                             << "                        _acc = fmaf(__low2float(_ah[_j]), __low2float(_bh[_j]), _acc);\n"
+                             << "                        _acc = fmaf(__high2float(_ah[_j]), __high2float(_bh[_j]), _acc);\n"
+                             << "                    }\n"
+                             << "                }\n";
+                    } else {
+                        out_ << "                for (wi32 _d = lane; _d < dim; _d += 32) _acc = fmaf(__half2float(_vp[_d]), __half2float(_qp[_d]), _acc);\n";
+                    }
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                         << "                _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_acc)" : "_acc") << ";\n";
+                } else if (vt.metric == "VEC_L2") {
+                    out_ << "                float _acc = 0.0f;\n"
+                         << "                for (wi32 _d = lane; _d < dim; _d += 32) { float _df = __half2float(_vp[_d]) - __half2float(_qp[_d]); _acc = fmaf(_df, _df, _acc); }\n"
+                         << "                for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                         << "                _sc = sqrtf(_acc);\n";
+                } else {
+                    out_ << "                float _dot = 0.0f, _aa = 0.0f;\n";
+                    if (use_f4) {
+                        out_ << "                const float4* __restrict__ _vp4 = (const float4*)_row;\n"
+                             << "                const float4* __restrict__ _qp4 = (const float4*)q_vec;\n"
+                             << "                wi32 _n4 = dim >> 3;\n"
+                             << "                for (wi32 _i = lane; _i < _n4; _i += 32) {\n"
+                             << "                    float4 _a = _vp4[_i]; float4 _b = _qp4[_i];\n"
+                             << "                    const __half2* _ah = (const __half2*)&_a;\n"
+                             << "                    const __half2* _bh = (const __half2*)&_b;\n"
+                             << "                    for (int _j = 0; _j < 4; ++_j) {\n"
+                             << "                        float _x0 = __low2float(_ah[_j]), _y0 = __low2float(_bh[_j]);\n"
+                             << "                        float _x1 = __high2float(_ah[_j]), _y1 = __high2float(_bh[_j]);\n"
+                             << "                        _dot = fmaf(_x0, _y0, _dot); _aa = fmaf(_x0, _x0, _aa);\n"
+                             << "                        _dot = fmaf(_x1, _y1, _dot); _aa = fmaf(_x1, _x1, _aa);\n"
+                             << "                    }\n"
+                             << "                }\n";
+                    } else {
+                        out_ << "                for (wi32 _d = lane; _d < dim; _d += 32) { float _x = __half2float(_vp[_d]); float _y = __half2float(_qp[_d]); _dot = fmaf(_x, _y, _dot); _aa = fmaf(_x, _x, _aa); }\n";
+                    }
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) {\n"
+                         << "                    _dot += __shfl_down_sync(0xffffffffu, _dot, _o);\n"
+                         << "                    _aa  += __shfl_down_sync(0xffffffffu, _aa, _o);\n"
+                         << "                }\n"
+                         << "                float _cos = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n"
+                         << "                _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+                }
+                out_ << "                if (_sc == _sc) _valid_row = 1;\n";
+            } else {
+                const bool use_f4 = ((vt.dim & 3) == 0);
+                out_ << "                const float* __restrict__ _vp = (const float*)_row;\n";
+                if (vt.metric == "VEC_DOT") {
+                    out_ << "                float _acc = 0.0f;\n";
+                    if (use_f4) {
+                        out_ << "                const float4* __restrict__ _vp4 = (const float4*)_vp;\n"
+                             << "                const float4* __restrict__ _qp4 = (const float4*)q_vec;\n"
+                             << "                wi32 _n4 = dim >> 2;\n"
+                             << "                for (wi32 _i = lane; _i < _n4; _i += 32) {\n"
+                             << "                    float4 _a = _vp4[_i]; float4 _b = _qp4[_i];\n"
+                             << "                    _acc += _a.x * _b.x + _a.y * _b.y + _a.z * _b.z + _a.w * _b.w;\n"
+                             << "                }\n";
+                    } else {
+                        out_ << "                for (wi32 _d = lane; _d < dim; _d += 32) _acc += _vp[_d] * q_vec[_d];\n";
+                    }
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                         << "                _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_acc)" : "_acc") << ";\n";
+                } else if (vt.metric == "VEC_L2") {
+                    out_ << "                float _acc = 0.0f;\n";
+                    if (use_f4) {
+                        out_ << "                const float4* __restrict__ _vp4 = (const float4*)_vp;\n"
+                             << "                const float4* __restrict__ _qp4 = (const float4*)q_vec;\n"
+                             << "                wi32 _n4 = dim >> 2;\n"
+                             << "                for (wi32 _i = lane; _i < _n4; _i += 32) {\n"
+                             << "                    float4 _a = _vp4[_i]; float4 _b = _qp4[_i];\n"
+                             << "                    float _dx = _a.x - _b.x, _dy = _a.y - _b.y, _dz = _a.z - _b.z, _dw = _a.w - _b.w;\n"
+                             << "                    _acc += _dx * _dx + _dy * _dy + _dz * _dz + _dw * _dw;\n"
+                             << "                }\n";
+                    } else {
+                        out_ << "                for (wi32 _d = lane; _d < dim; _d += 32) { float _df = _vp[_d] - q_vec[_d]; _acc += _df * _df; }\n";
+                    }
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                         << "                _sc = sqrtf(_acc);\n";
+                } else {
+                    out_ << "                float _dot = 0.0f, _aa = 0.0f;\n";
+                    if (use_f4) {
+                        out_ << "                const float4* __restrict__ _vp4 = (const float4*)_vp;\n"
+                             << "                const float4* __restrict__ _qp4 = (const float4*)q_vec;\n"
+                             << "                wi32 _n4 = dim >> 2;\n"
+                             << "                for (wi32 _i = lane; _i < _n4; _i += 32) {\n"
+                             << "                    float4 _a = _vp4[_i]; float4 _b = _qp4[_i];\n"
+                             << "                    _dot += _a.x * _b.x + _a.y * _b.y + _a.z * _b.z + _a.w * _b.w;\n"
+                             << "                    _aa  += _a.x * _a.x + _a.y * _a.y + _a.z * _a.z + _a.w * _a.w;\n"
+                             << "                }\n";
+                    } else {
+                        out_ << "                for (wi32 _d = lane; _d < dim; _d += 32) { float _x = _vp[_d]; _dot += _x * q_vec[_d]; _aa += _x * _x; }\n";
+                    }
+                    out_ << "                for (int _o = 16; _o > 0; _o >>= 1) {\n"
+                         << "                    _dot += __shfl_down_sync(0xffffffffu, _dot, _o);\n"
+                         << "                    _aa  += __shfl_down_sync(0xffffffffu, _aa, _o);\n"
+                         << "                }\n"
+                         << "                float _cos = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n"
+                         << "                _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+                }
+                out_ << "                if (_sc == _sc) _valid_row = 1;\n";
+            }
         } else {
-            out_ << "                    float _dot = 0.0f, _aa = 0.0f;\n"
-                 << "                    for (wi32 _d = lane; _d < dim; _d += 32) { float _x = _vp[_d]; _dot += _x * q_vec[_d]; _aa += _x * _x; }\n"
-                 << "                    for (int _o = 16; _o > 0; _o >>= 1) {\n"
-                 << "                        _dot += __shfl_down_sync(0xffffffffu, _dot, _o);\n"
-                 << "                        _aa  += __shfl_down_sync(0xffffffffu, _aa, _o);\n"
-                 << "                    }\n"
-                 << "                    float _cos = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n"
-                 << "                    _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+            out_ << "                wi32 _v0 = c" << vb << "[_r];\n"
+                 << "                wi32 _vn = c" << vb << "[_r + 1] - _v0;\n"
+                 << "                if (_vn == dim) {\n"
+                 << "                    const float* __restrict__ _vp = c" << vb << "_ch0 + _v0;\n";
+            if (vt.metric == "VEC_DOT") {
+                out_ << "                    float _acc = 0.0f;\n"
+                     << "                    for (wi32 _d = lane; _d < dim; _d += 32) _acc += _vp[_d] * q_vec[_d];\n"
+                     << "                    for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                     << "                    _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_acc)" : "_acc") << ";\n";
+            } else if (vt.metric == "VEC_L2") {
+                out_ << "                    float _acc = 0.0f;\n"
+                     << "                    for (wi32 _d = lane; _d < dim; _d += 32) { float _df = _vp[_d] - q_vec[_d]; _acc += _df * _df; }\n"
+                     << "                    for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
+                     << "                    _sc = sqrtf(_acc);\n";
+            } else {
+                out_ << "                    float _dot = 0.0f, _aa = 0.0f;\n"
+                     << "                    for (wi32 _d = lane; _d < dim; _d += 32) { float _x = _vp[_d]; _dot += _x * q_vec[_d]; _aa += _x * _x; }\n"
+                     << "                    for (int _o = 16; _o > 0; _o >>= 1) {\n"
+                     << "                        _dot += __shfl_down_sync(0xffffffffu, _dot, _o);\n"
+                     << "                        _aa  += __shfl_down_sync(0xffffffffu, _aa, _o);\n"
+                     << "                    }\n"
+                     << "                    float _cos = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n"
+                     << "                    _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
+            }
+            out_ << "                    if (_sc == _sc) _valid_row = 1;\n"
+                 << "                }\n";
         }
-        out_ << "                    if (_sc == _sc) _valid_row = 1;\n"
-             << "                }\n"
-             << "            }\n"
+        out_ << "            }\n"
              << "            if (lane == 0) {\n"
              << "                cand_sc[warp_in_blk] = _valid_row ? _sc : init_bad;\n"
              << "                cand_id[warp_in_blk] = _valid_row ? _r : -1LL;\n";

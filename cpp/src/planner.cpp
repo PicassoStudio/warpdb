@@ -688,6 +688,8 @@ struct Binder {
                             cr->nested_type = cm.to_type_desc();
                             cr->decimal_precision = cm.decimal_precision;
                             cr->decimal_scale = cm.decimal_scale;
+                            cr->vec_dim = cm.vec_dim;
+                            cr->vec_elem = cm.vec_elem;
                             cr->nullable = cm.has_nulls || s.nullable_from_outer;
                             cr->col_has_nulls = cm.has_nulls;
                             cr->dict_values = cm.dict_values;
@@ -717,6 +719,8 @@ struct Binder {
         e->nested_type = cm.to_type_desc();
         e->decimal_precision = cm.decimal_precision;
         e->decimal_scale = cm.decimal_scale;
+        e->vec_dim = cm.vec_dim;
+        e->vec_elem = cm.vec_elem;
         e->col_has_nulls = cm.has_nulls;
         e->nullable = cm.has_nulls || si.nullable_from_outer;
         e->dict_values = cm.dict_values;
@@ -901,6 +905,10 @@ struct Binder {
                     }
                     if (it_pb != param_bindings->end() && !it_pb->second.is_null) {
                         e->dtype = it_pb->second.dtype;
+                        if (e->dtype == WarpType::FIXED_VEC) {
+                            e->vec_dim = it_pb->second.vec_dim;
+                            e->vec_elem = it_pb->second.vec_elem;
+                        }
                         if (is_decimal(e->dtype)) {
                             if (it_pb->second.decimal_precision > 0) {
                                 e->decimal_precision = it_pb->second.decimal_precision;
@@ -2899,14 +2907,17 @@ struct Binder {
                 if (fn == "VEC_DOT" || fn == "ARRAY_DOT_PRODUCT" || fn == "LIST_DOT_PRODUCT" ||
                     fn == "VEC_L2" || fn == "ARRAY_DISTANCE" || fn == "LIST_DISTANCE" ||
                     fn == "VEC_COSINE" || fn == "ARRAY_COSINE_SIMILARITY" || fn == "LIST_COSINE_SIMILARITY") {
-                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 LIST arguments");
+                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 vector/LIST arguments");
                     auto v1 = bind(a->args[0], allow_agg, allow_win);
                     auto v2 = bind(a->args[1], allow_agg, allow_win);
-                    if (v1->dtype != WarpType::LIST || v2->dtype != WarpType::LIST) {
-                        throw std::runtime_error(fn + " arguments must be LISTs of numeric values");
+                    auto is_vec_ok = [](const ExprIRPtr& v) {
+                        return v->dtype == WarpType::LIST || v->dtype == WarpType::FIXED_VEC;
+                    };
+                    if (!is_vec_ok(v1) || !is_vec_ok(v2)) {
+                        throw std::runtime_error(fn + " arguments must be VECTOR or numeric LIST values");
                     }
                     auto check_vec_elem = [&](const ExprIRPtr& v) {
-                        if (!v->nested_type.children.empty()) {
+                        if (v->dtype == WarpType::LIST && !v->nested_type.children.empty()) {
                             WarpType et = v->nested_type.children[0].dtype;
                             if (!is_numeric(et)) {
                                 throw std::runtime_error(fn + " requires numeric LIST elements");
@@ -5293,6 +5304,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         oc.dict_values = oir->dict_values;
         oc.decimal_precision = oir->decimal_precision;
         oc.decimal_scale = oir->decimal_scale;
+        oc.vec_dim = oir->vec_dim;
+        oc.vec_elem = oir->vec_elem;
         out_alias_idx[to_lower(oname)] = static_cast<int32_t>(plan.outputs.size());
         plan.outputs.push_back(std::move(oc));
     }

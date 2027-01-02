@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
+
+#include "warpdb/storage.hpp"
 
 namespace warpdb {
 
@@ -52,6 +55,10 @@ struct IvfPqBuildParams {
     int32_t pq_m = 0;        // 0 = auto: largest divisor of dim in [1, 32]
     AnnMetric metric = AnnMetric::Cosine;
     int32_t max_iters = 12;
+    // Optional GPU encoder callback (vecs_f32, n_live, dim, centroids, nlist, codebooks, pq_m, pq_ksub, norm_cos, out_list, out_codes)
+    std::function<bool(
+        const float*, size_t, uint32_t, const float*, uint32_t, const float*, uint32_t, uint32_t, bool,
+        std::vector<uint32_t>&, std::vector<uint8_t>&)> gpu_encode_hook;
 };
 
 struct IvfPqBuildResult {
@@ -60,7 +67,10 @@ struct IvfPqBuildResult {
     int32_t pq_m = 0;
     int32_t pq_ksub = 0;
     int64_t indexed_rows = 0;
+    int64_t indexed_base_rows = 0;
+    uint64_t built_epoch = 0;
     uint64_t file_bytes = 0;
+    std::vector<IndexedSegSpan> indexed_segs;
 };
 
 // Zero-copy mmap view over a validated WIVF0001 index file
@@ -129,8 +139,16 @@ IvfPqBuildResult build_ivfpq_index_file(
     const IvfPqBuildParams& params,
     const std::string& out_path);
 
-// Stage 1 + Stage 2 CPU search: returns up to rerank_k candidate base row_ids (skipping tombstone bits),
-// ordered by approximate distance (closest first). Caller performs exact FP32 rerank + WAL delta merge.
+// Build an IVF-PQ index over a .warpdb v4 (single- or multi-segment) or SHM table for either
+// LIST<FLOAT32> or FIXED_VEC<F32|F16|Q8_0|B1> columns, persisting atomically to out_path.
+IvfPqBuildResult build_ivfpq_index_for_table(
+    const TableMeta& tm,
+    const ColumnMeta& col,
+    const IvfPqBuildParams& params,
+    const std::string& out_path);
+
+// Stage 1 + Stage 2 CPU search: returns up to rerank_k candidate base row_ids (skipping tombstone bits
+// and optional allow_bits pre-filter), ordered by approximate distance (closest first).
 std::vector<IvfPqCandidate> search_ivfpq_cpu(
     const IvfPqMmapView& idx,
     const float* query_vec,
@@ -138,7 +156,12 @@ std::vector<IvfPqCandidate> search_ivfpq_cpu(
     int32_t nprobe,
     int32_t rerank_k,
     const uint64_t* tombstone,
-    int64_t tombstone_rows);
+    int64_t tombstone_rows,
+    const uint64_t* allow_bits = nullptr,
+    int64_t allow_rows = 0);
+
+// Structural validity check for WFTS0001 / WIVF0001 across DML epochs.
+bool is_table_index_structurally_valid(const TableMeta& tm, const TableIndexMeta& ix);
 
 // Helper: compute top-nprobe coarse list IDs and per-(list, subspace, ksub) ADC distance LUTs
 // (shared by both CPU search and CUDA GPU IVF-PQ search).

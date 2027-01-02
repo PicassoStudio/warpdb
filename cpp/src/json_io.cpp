@@ -1062,6 +1062,7 @@ void write_result_to_json(const ResultTable& rt, const std::string& out_path, bo
                     line += json_escape(sv);
                     break;
                 }
+                case WarpType::FIXED_VEC:
                 case WarpType::LIST:
                 case WarpType::STRUCT:
                 case WarpType::MAP: {

@@ -1168,7 +1168,8 @@ void Session::rollback_transaction() {
 void Session::prepare_v4_scope_tables(
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
     bool force_materialize_tombstones,
-    const std::unordered_set<std::string>* referenced_tables) {
+    const std::unordered_set<std::string>* referenced_tables,
+    const std::unordered_set<std::string>* skip_materialize_tables) {
     constexpr size_t kMaxV4ShmCacheEntries = 64;
     for (auto& kv : scope_tables) {
         if (referenced_tables != nullptr &&
@@ -1184,6 +1185,11 @@ void Session::prepare_v4_scope_tables(
         auto tit = tables_.find(kv.first);
         if (tit != tables_.end() && tit->second && tit->second->v4_root_dir == fresh->v4_root_dir) {
             tit->second = fresh;
+        }
+        if (skip_materialize_tables != nullptr &&
+            (skip_materialize_tables->contains(kv.first) ||
+             skip_materialize_tables->contains(to_lower(kv.first)))) {
+            continue;
         }
         bool need_mat = fresh->needs_v4_materialize() || (force_materialize_tombstones && fresh->deleted_count > 0);
         if (!need_mat) continue;
@@ -1582,7 +1588,7 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
             nd.v_len = rc.valid.size();
             cur_off += align64(rc.valid.size());
         }
-        if (rc.dtype == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(rc.dtype)) {
             nd.b_off = cur_off;
             nd.b_len = rc.blob.size();
             cur_off += align64(rc.blob.size());
@@ -1607,7 +1613,7 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
         hdr[2 + ni * 6 + 5] = nd.b_len;
         if (!rc.data.empty()) std::memcpy(base + nd.d_off, rc.data.data(), rc.data.size());
         if (nd.has_null && !rc.valid.empty()) std::memcpy(base + nd.v_off, rc.valid.data(), rc.valid.size());
-        if (rc.dtype == WarpType::GERMAN_STRING && !rc.blob.empty()) std::memcpy(base + nd.b_off, rc.blob.data(), rc.blob.size());
+        if (is_gs_backed(rc.dtype) && !rc.blob.empty()) std::memcpy(base + nd.b_off, rc.blob.data(), rc.blob.size());
     }
     ::munmap(base_raw, total_bytes);
 
@@ -1631,9 +1637,12 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
             ColumnMeta cm;
             cm.index = col_idx;
             cm.name = rc.name;
+            cm.col_id = rc.col_id;
             cm.dtype = rc.dtype;
             cm.decimal_precision = rc.decimal_precision;
             cm.decimal_scale = rc.decimal_scale;
+            cm.vec_dim = rc.vec_dim;
+            cm.vec_elem = rc.vec_elem;
             cm.phys_encoding = PhysEncoding::RAW;
             cm.dict_values = rc.dict_values;
             if (rc.dtype != WarpType::STRUCT) {
@@ -1772,6 +1781,7 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                     case WarpType::GERMAN_STRING:
                     case WarpType::BYTEA:
                     case WarpType::INET:
+                    case WarpType::FIXED_VEC:
                     case WarpType::LIST:
                     case WarpType::STRUCT:
                     case WarpType::MAP:

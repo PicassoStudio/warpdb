@@ -482,7 +482,10 @@ class Connection:
                 except Exception:
                     tbl = None
             if tbl is not None and any(
-                pa.types.is_nested(f.type) for f in tbl.schema
+                pa.types.is_nested(f.type)
+                or pa.types.is_fixed_size_list(f.type)
+                or (f.metadata is not None and b"ARROW:extension:name" in f.metadata)
+                for f in tbl.schema
             ):
                 tmp_shm = f"__reg_nested_{name.lower()}"
                 register_arrow_native(self._lib, sess, tmp_shm, tbl)

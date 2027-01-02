@@ -1,0 +1,54 @@
+{
+  "version": "2.11.0",
+  "platform": "Linux-aarch64",
+  "benchmarks": {
+    "vec_100k_768d_v32_cpu_ms": 3.955,
+    "vec_100k_768d_v32_gpu_tvf_ms": 3.591,
+    "vec_100k_768d_v32_gpu_sql_exec_ms": 2.649,
+    "vec_100k_768d_v16_cpu_ms": 17.195,
+    "vec_100k_768d_v16_gpu_tvf_ms": 7.993,
+    "vec_100k_768d_v16_gpu_sql_exec_ms": 4.253,
+    "vec_100k_768d_vq8_cpu_ms": 1.554,
+    "vec_100k_768d_vq8_gpu_tvf_ms": 1.888,
+    "vec_100k_768d_vq8_gpu_sql_exec_ms": 1.002,
+    "vec_100k_768d_vb1_cpu_ms": 1.146,
+    "vec_100k_768d_vb1_gpu_tvf_ms": 1.357,
+    "vec_100k_768d_vb1_gpu_sql_exec_ms": 0.502,
+    "vec_100k_768d_vq8_filtered_5pct_cpu_ms": 1.483,
+    "ivfpq_100k_768d_gpu_build_ms": 2145.01,
+    "fts_50k_build_ms": 267.63,
+    "fts_50k_exact_symbol_ms": 0.458,
+    "upsert_50k_single_row_ms": 3.659,
+    "fts_50k_wal_dirty_ms": 0.33
+  },
+  "gpu_parity": {
+    "v32": {
+      "backend": "warpcc-cuda",
+      "top1_id": 42424,
+      "top10_exact_match": true,
+      "max_score_diff_tvf": 0.0,
+      "max_score_diff_sql": 0.0
+    },
+    "v16": {
+      "backend": "warpcc-cuda",
+      "top1_id": 42424,
+      "top10_exact_match": true,
+      "max_score_diff_tvf": 0.0,
+      "max_score_diff_sql": 0.0
+    },
+    "vq8": {
+      "backend": "warpcc-cuda",
+      "top1_id": 42424,
+      "top10_exact_match": true,
+      "max_score_diff_tvf": 0.0,
+      "max_score_diff_sql": 0.0
+    },
+    "vb1": {
+      "backend": "warpcc-cuda",
+      "top1_id": 42424,
+      "top10_exact_match": true,
+      "max_score_diff_tvf": 0.0,
+      "max_score_diff_sql": 0.0
+    }
+  }
+}

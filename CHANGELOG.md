@@ -2,6 +2,28 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.11.0] - 2027-01-02
+
+### Quantized Mutable Vectors, Native UPSERT, Multi-Field BM25F (`WFTS0001`), and Composable Retrieval TVFs
+- **First-Class `FIXED_VEC<F32|F16|Q8_0|B1>` and WAL v2 (`cpp/include/warpdb/{vec_simd,types,storage,v4_storage}.hpp`, `cpp/src/{v4_storage,capi,parser,storage,mmap_cache,runtime_catalog,jit_backend,codegen_*}.cpp`):**
+  - Added flat fixed-stride `WarpType::FIXED_VEC` supporting `VECTOR(D)` / `VECTOR_F32(D)`, `VECTOR_F16(D)` / `HALFVEC(D)`, `VECTOR_Q8(D)` (16-byte aligned header plus `[-127, 127]` symmetric unit-quantized int8 payload), and `VECTOR_B1(D)` / `BITVEC(D)` (16-byte aligned bit-packed words) with 64-bit byte addressing and zero `int32_t` offset overflow cliff.
+  - Bumped `.warpdb v4` WAL format to version 2 (backward-reading v1 and v2 frames) persisting `col_id`, `vec_elem`, and `vec_dim` with a `16 MiB` byte-capped auto-flush threshold alongside the `4,096`-row cap.
+  - Fixed Arrow C Data Interface extension precedence so `ARROW:extension:name` (`warpdb.vec_q8_0`, `warpdb.vec_b1`) is inspected before `w:16` (`UUID`) and `w:24` (`INET`), and preserved field metadata across Python `register_arrow_native()`.
+  - Added compact `options_json` vector parameter decoding (`vec_f32_b64`, `vec_f16_b64`, `vec_q8_b64`, `vec_b1_b64`, and JSON numeric arrays) and `WarpHostParam` kinds `6..9` without changing `sizeof(WarpHostParam)`.
+  - Fixed v4 storage and index lifecycle edge cases across `v4_truncate()`, `v4_alter_drop_column()`, `v4_alter_rename_column()`, `v4_persist_indexes()` epoch CAS, `v4_find_rowids_by_key()` early-return WAL frame CAS, `pack_result_to_shm()`, and legacy manifest `col_id`/`indexed_segs` backfill.
+- **Native `INSERT ... ON CONFLICT` (`UPSERT`) and Keyed Point `UPDATE` (`cpp/include/warpdb/ast.hpp`, `cpp/src/{parser,v4_storage,runtime_dml}.cpp`):**
+  - Implemented `INSERT ... ON CONFLICT (...) DO NOTHING` and `DO UPDATE SET ... [WHERE ...]` with TOCTOU-free `v4_match_rowids_by_key_and_fetch()` and single-commit `v4_apply_delta_atomic()`.
+  - Enforced PostgreSQL conflict semantics (NULL keys never conflict, intra-batch duplicates keep first row under `DO NOTHING` and raise an error under `DO UPDATE`, transactional `ROLLBACK` restores exact pre-upsert state) with zero-fetch fast paths for `DO NOTHING` and full-overwrite `DO UPDATE`.
+  - Added a keyed point and `IN`-list `UPDATE` fast path (including `FIXED_VEC` assignments) avoiding full-table SHM materialization.
+- **Multi-Field BM25F (`WFTS0001`), Block-Max WAND, and Live WAL Delta Merge (`cpp/include/warpdb/{fts_index,ivfpq_index}.hpp`, `cpp/src/{fts_index,ivfpq_index,runtime_ddl}.cpp`):**
+  - Built zero-copy 64-byte-aligned mmap `WFTS0001` full-text indexes supporting 1 to 16 weighted fields, dual-channel `tech_code` (compound identifiers plus `camelCase`/`snake_case`/delimiter sub-tokens), `unicode`, and `whitespace` tokenizers, optional `light`/`porter` stemmers and `en` stopwords, 128-doc bitpacked Block-Max WAND posting blocks, optional phrase/proximity positions, and O(1) `STR_FSST` single-row snippet extraction.
+  - Added `CREATE INDEX ... USING fts (...) WITH (...)`, `REINDEX INDEX` / `REINDEX TABLE`, `PRAGMA index_stats('tbl')`, structural segment-span index validity across DML epochs, live WAL and post-index delta merging with exact `N_live` and `df_total` IDF scaling, and `prepare_v4_scope_tables()` selective bypass eliminating eager SHM materialization on retrieval queries.
+  - Extended `WIVF0001` (`build_ivfpq_index_for_table`, `search_ivfpq_cpu`, `try_execute_ivfpq_ann`) to support `FIXED_VEC<F32|F16|Q8_0|B1>`, multi-segment v4 tables, `$1` vector parameters, and pre-filter allow bitmaps.
+- **Composable Retrieval TVFs, SIMD, FTLC 0.6.1 CUDA PTX, and Additive C ABI v2 (`cpp/include/warpdb/{retrieval_exec,cuda_backend,warpdb_c.h}`, `cpp/src/{retrieval_exec,codegen_cuda,cuda_backend,capi}.cpp`):**
+  - Added `fts_search()`, `vec_search()`, and `hybrid_search()` table-valued functions with named `=>` arguments, outer `WHERE` zone-map pre-filter bitmap pushdown, selectivity-adaptive IVF-PQ vs. exact SIMD scan, union cross-evaluation, `adaptive` / `rrf` / `linear` / `dbsf` fusion, and `bm25_margin` / `vec_zscore` / `vec_mad_zscore` abstention telemetry.
+  - Added NEON (`vdotq_s32`, FP16, F32, POPCNT) and AVX2 (`_mm256_sign_epi8` + `_mm256_maddubs_epi16`, F16C, FMA) SIMD kernels in `vec_simd.hpp`, plus FTLC `0.6.1` CUDA PTX kernels for `FIXED_VEC<Q8_0>` (`int4` + `__dp4a` + `__reduce_add_sync`), `FIXED_VEC<F16>` (`float4` + `<cuda_fp16.h>`), `FIXED_VEC<B1>` (`uint4` + `__popc`), `FIXED_VEC<F32>` (`float4`), GPU IVF-PQ residual encoding, and unified ATS vs. discrete PCIe cost gates.
+  - Exported additive C ABI v2 capability bits `WARPDB_CAP_UPSERT` (bit 21), `WARPDB_CAP_FTS_BM25` (bit 22), `WARPDB_CAP_VEC_QUANT` (bit 23), and `WARPDB_CAP_HYBRID_RRF` (bit 24) (`warpdb_capabilities() == 0x1FFFFFF`, `WARPDB_C_ABI_VERSION == 2u`).
+
 ## [2.10.0] - 2027-01-02
 
 ### Zero-Dependency Linear-Time Regex Engine and High-Recall Parallel SIMD/GPU IVF-PQ

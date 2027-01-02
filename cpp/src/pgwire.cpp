@@ -92,6 +92,7 @@ int32_t warp_type_to_pg_oid(WarpType dt) {
         case WarpType::INTERVAL: return kOidInterval;
         case WarpType::BYTEA: return kOidBytea;
         case WarpType::INET: return kOidInet;
+        case WarpType::FIXED_VEC:
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING:
         case WarpType::LIST:
@@ -548,6 +549,7 @@ std::string warp_type_to_pg_typename(WarpType dt, int32_t prec = 0, int32_t scal
         case WarpType::INTERVAL: return "interval";
         case WarpType::BYTEA: return "bytea";
         case WarpType::INET: return "inet";
+        case WarpType::FIXED_VEC: return "vector";
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "text";
         case WarpType::LIST: return "json";

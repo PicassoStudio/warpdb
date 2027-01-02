@@ -446,6 +446,13 @@ static ColumnMeta parse_column_meta_json(const JsonValue& cj, int depth = 0) {
     if (cj.has("decimal_scale") && !cj.at("decimal_scale").is_null()) {
         cm.decimal_scale = static_cast<int32_t>(cj.at("decimal_scale").as_int());
     }
+    if (cj.has("vec_dim") && !cj.at("vec_dim").is_null()) {
+        cm.vec_dim = static_cast<int32_t>(cj.at("vec_dim").as_int());
+    }
+    if (cj.has("vec_elem") && cj.at("vec_elem").is_string()) {
+        const auto& ve = cj.at("vec_elem").sval;
+        cm.vec_elem = parse_vec_elem(ve.data(), ve.size());
+    }
     if (cj.has("is_sorted") && !cj.at("is_sorted").is_null()) {
         cm.is_sorted = cj.at("is_sorted").bval;
     }
@@ -564,17 +571,47 @@ std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const st
         for (const auto& ij : root.at("indexes").arr) {
             TableIndexMeta im;
             im.name = ij.at("name").sval;
-            im.col_name = ij.at("col_name").sval;
+            im.col_name = ij.has("col_name") ? ij.at("col_name").sval : "";
             im.index_type = ij.has("index_type") ? ij.at("index_type").sval : "ivfpq";
             im.metric = ij.has("metric") ? ij.at("metric").sval : "cosine";
             im.file_name = ij.at("file_name").sval;
             validate_safe_meta_filename(im.file_name, "index file_name");
             if (ij.has("col_id")) im.col_id = ij.at("col_id").as_int();
+            if (ij.has("col_names") && ij.at("col_names").is_array()) {
+                for (const auto& cn : ij.at("col_names").arr) im.col_names.push_back(cn.sval);
+            }
+            if (ij.has("col_ids") && ij.at("col_ids").is_array()) {
+                for (const auto& cid : ij.at("col_ids").arr) im.col_ids.push_back(cid.as_int());
+            }
+            if (ij.has("field_weights") && ij.at("field_weights").is_array()) {
+                for (const auto& fw : ij.at("field_weights").arr) im.field_weights.push_back(static_cast<float>(fw.as_double()));
+            }
+            if (im.col_names.empty() && !im.col_name.empty()) im.col_names.push_back(im.col_name);
+            if (im.col_ids.empty() && im.col_id > 0) im.col_ids.push_back(im.col_id);
+            if (im.field_weights.empty() && !im.col_names.empty()) im.field_weights.assign(im.col_names.size(), 1.0f);
             if (ij.has("built_epoch")) im.built_epoch = static_cast<uint64_t>(ij.at("built_epoch").as_int());
             if (ij.has("indexed_base_rows")) im.indexed_base_rows = ij.at("indexed_base_rows").as_int();
+            if (ij.has("indexed_seg_count")) im.indexed_seg_count = static_cast<int32_t>(ij.at("indexed_seg_count").as_int());
+            if (ij.has("indexed_segs") && ij.at("indexed_segs").is_array()) {
+                for (const auto& sj : ij.at("indexed_segs").arr) {
+                    if (sj.is_array() && sj.arr.size() >= 3) {
+                        im.indexed_segs.push_back({static_cast<int32_t>(sj.arr[0].as_int()), sj.arr[1].as_int(), sj.arr[2].as_int()});
+                    }
+                }
+            }
+            if (im.indexed_segs.empty() && im.indexed_base_rows > 0) {
+                im.indexed_segs.push_back({0, im.indexed_base_rows, 0});
+                im.indexed_seg_count = 1;
+            }
             if (ij.has("nlist")) im.nlist = static_cast<int32_t>(ij.at("nlist").as_int());
             if (ij.has("pq_m")) im.pq_m = static_cast<int32_t>(ij.at("pq_m").as_int());
             if (ij.has("dim")) im.dim = static_cast<int32_t>(ij.at("dim").as_int());
+            if (ij.has("tokenizer") && ij.at("tokenizer").is_string()) im.tokenizer = ij.at("tokenizer").sval;
+            if (ij.has("stemmer") && ij.at("stemmer").is_string()) im.stemmer = ij.at("stemmer").sval;
+            if (ij.has("stopwords") && ij.at("stopwords").is_string()) im.stopwords = ij.at("stopwords").sval;
+            if (ij.has("bm25_k1")) im.bm25_k1 = static_cast<float>(ij.at("bm25_k1").as_double());
+            if (ij.has("bm25_b")) im.bm25_b = static_cast<float>(ij.at("bm25_b").as_double());
+            if (ij.has("store_positions")) im.store_positions = ij.at("store_positions").bval;
             tm->indexes.push_back(std::move(im));
         }
     }
@@ -807,6 +844,8 @@ static void write_column_recursive(
     cm.dtype = rc.dtype;
     cm.decimal_precision = rc.decimal_precision;
     cm.decimal_scale = rc.decimal_scale;
+    cm.vec_dim = rc.vec_dim;
+    cm.vec_elem = rc.vec_elem;
     cm.phys_encoding = PhysEncoding::RAW;
 
     const uint8_t* vptr = nullptr;
@@ -1036,6 +1075,7 @@ static void write_column_recursive(
             case WarpType::GERMAN_STRING:
             case WarpType::BYTEA:
             case WarpType::INET:
+            case WarpType::FIXED_VEC:
             case WarpType::LIST:
             case WarpType::STRUCT:
             case WarpType::MAP:
@@ -1148,8 +1188,12 @@ static void write_column_recursive(
     }
     meta_json << ",\"phys_scale\":" << cm.phys_scale
               << ",\"decimal_precision\":" << cm.decimal_precision
-              << ",\"decimal_scale\":" << cm.decimal_scale
-              << ",\"is_sorted\":" << (cm.is_sorted ? "true" : "false")
+              << ",\"decimal_scale\":" << cm.decimal_scale;
+    if (cm.dtype == WarpType::FIXED_VEC) {
+        meta_json << ",\"vec_elem\":" << json_escape(vec_elem_name(cm.vec_elem))
+                  << ",\"vec_dim\":" << cm.vec_dim;
+    }
+    meta_json << ",\"is_sorted\":" << (cm.is_sorted ? "true" : "false")
               << ",\"is_unique\":" << (cm.is_unique ? "true" : "false")
               << ",\"data_file\":" << json_escape(cm.data_file)
               << ",\"valid_file\":" << (cm.valid_file.empty() ? "null" : json_escape(cm.valid_file))
@@ -1319,6 +1363,21 @@ static std::string format_scalar_cell_nested(const ResultColumn& col, int64_t ro
             std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 24, 24);
             std::string s = format_inet_literal(v);
             return json_mode ? json_escape(s) : ("'" + s + "'");
+        }
+        case WarpType::FIXED_VEC: {
+            size_t rbytes = vec_row_bytes(col.vec_elem, col.vec_dim);
+            if (rbytes == 0 || col.vec_dim <= 0) return "[]";
+            std::vector<float> tmp(static_cast<size_t>(col.vec_dim));
+            decode_vec_row_to_f32(col.data.data() + static_cast<size_t>(row_idx) * rbytes, col.vec_elem, col.vec_dim, tmp.data());
+            std::string out = "[";
+            char buf[32];
+            for (int32_t i = 0; i < col.vec_dim; ++i) {
+                if (i) out += ",";
+                std::snprintf(buf, sizeof(buf), "%.7g", tmp[static_cast<size_t>(i)]);
+                out += buf;
+            }
+            out += "]";
+            return out;
         }
         case WarpType::BYTEA: {
             GermanString g{};
@@ -1505,6 +1564,21 @@ std::string format_cell_value(
             std::string s = format_inet_literal(v);
             return json_mode ? json_escape(s) : s;
         }
+        case WarpType::FIXED_VEC: {
+            size_t rbytes = vec_row_bytes(col.vec_elem, col.vec_dim);
+            if (rbytes == 0 || col.vec_dim <= 0) return "[]";
+            std::vector<float> tmp(static_cast<size_t>(col.vec_dim));
+            decode_vec_row_to_f32(col.data.data() + static_cast<size_t>(row_idx) * rbytes, col.vec_elem, col.vec_dim, tmp.data());
+            std::string out = "[";
+            char buf[32];
+            for (int32_t i = 0; i < col.vec_dim; ++i) {
+                if (i) out += ",";
+                std::snprintf(buf, sizeof(buf), "%.7g", tmp[static_cast<size_t>(i)]);
+                out += buf;
+            }
+            out += "]";
+            return out;
+        }
         case WarpType::BYTEA: {
             GermanString g{};
             std::memcpy(&g, col.data.data() + static_cast<size_t>(row_idx) * sizeof(GermanString), sizeof(GermanString));
@@ -1675,6 +1749,11 @@ static void append_null_to_result_col(ResultColumn& rc, const TypeDesc& td) {
         case WarpType::UUID: append_pod_bytes<WarpUuid>(rc.data, WarpUuid{}); break;
         case WarpType::INTERVAL: append_pod_bytes<WarpInterval>(rc.data, WarpInterval{}); break;
         case WarpType::INET: append_pod_bytes<WarpInet>(rc.data, WarpInet{}); break;
+        case WarpType::FIXED_VEC: {
+            size_t rbytes = vec_row_bytes(td.vec_elem, td.vec_dim);
+            rc.data.insert(rc.data.end(), rbytes, 0);
+            break;
+        }
         case WarpType::GERMAN_STRING:
         case WarpType::BYTEA: append_pod_bytes<GermanString>(rc.data, GermanString{}); break;
         case WarpType::LIST:
@@ -1833,6 +1912,12 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
             append_pod_bytes<WarpInet>(rc.data, iv);
             break;
         }
+        case WarpType::FIXED_VEC: {
+            size_t rbytes = vec_row_bytes(td.vec_elem, td.vec_dim);
+            r.skip_value_body(tag, depth + 1);
+            rc.data.insert(rc.data.end(), rbytes, 0);
+            break;
+        }
         case WarpType::GERMAN_STRING:
         case WarpType::BYTEA: {
             std::string tmp;
@@ -1910,9 +1995,12 @@ bool slice_disk_column(
     if (is_nested(cm.dtype) || start_row < 0 || count < 0) return false;
     rc = ResultColumn{};
     rc.name = out_name;
+    rc.col_id = cm.col_id;
     rc.dtype = cm.dtype;
     rc.decimal_precision = cm.decimal_precision;
     rc.decimal_scale = cm.decimal_scale;
+    rc.vec_dim = cm.vec_dim;
+    rc.vec_elem = cm.vec_elem;
     rc.nullable = cm.has_nulls;
     rc.dict_values = cm.dict_values;
 
@@ -1927,7 +2015,7 @@ bool slice_disk_column(
         if (!ok) return false;
     }
 
-    size_t item_sz = warp_type_itemsize(cm.dtype);
+    size_t item_sz = col_row_bytes(cm.dtype, cm.vec_elem, cm.vec_dim);
 
     if (cm.phys_encoding == PhysEncoding::CONSTANT) {
         rc.data.resize(static_cast<size_t>(count) * item_sz);
@@ -2261,9 +2349,12 @@ bool slice_shm_column(
 
     rc = ResultColumn{};
     rc.name = out_name;
+    rc.col_id = cm.col_id;
     rc.dtype = cm.dtype;
     rc.decimal_precision = cm.decimal_precision;
     rc.decimal_scale = cm.decimal_scale;
+    rc.vec_dim = cm.vec_dim;
+    rc.vec_elem = cm.vec_elem;
     rc.nullable = cm.has_nulls;
     rc.dict_values = cm.dict_values;
 
@@ -2303,7 +2394,7 @@ bool slice_shm_column(
         rc.valid.assign(vp, vp + count);
     }
 
-    size_t item_sz = warp_type_itemsize(cm.dtype);
+    size_t item_sz = col_row_bytes(cm.dtype, cm.vec_elem, cm.vec_dim);
     uint64_t need_end = end_row * static_cast<uint64_t>(item_sz);
     if (need_end > d_len || d_off > shm_len || need_end > shm_len - d_off) return false;
 

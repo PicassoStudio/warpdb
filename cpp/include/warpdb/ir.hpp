@@ -114,6 +114,8 @@ struct ExprIR {
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     int32_t param_index = 0;
     int32_t table_slot = 0;  // 0 = probe, j+1 = build table of join j
     int32_t col_index = 0;
@@ -200,6 +202,8 @@ struct OutputCol {
     std::vector<std::string> dict_values;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool hidden_order_col = false;
 };
 
@@ -222,9 +226,13 @@ struct ParamValue {
     double dval = 0.0;
     WarpInet inet_val{};
     std::string sval;
+    std::vector<float> fvec;
+    std::vector<uint8_t> vec_raw; // encoded FIXED_VEC row bytes when vec_elem != F32 or pre-packed
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool is_null = false;
 };
 

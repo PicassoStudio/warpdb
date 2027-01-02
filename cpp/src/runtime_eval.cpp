@@ -464,7 +464,7 @@ bool try_parse_i64_strict(const std::string& s, int64_t& out) {
 
 bool can_eval_expr(const ExprIRPtr& e) {
     if (!e) return true;
-    if (is_nested(e->dtype)) return false;
+    if (is_nested(e->dtype) || e->dtype == WarpType::FIXED_VEC) return false;
     switch (e->kind) {
         case ExprIR::Kind::ColRef:
         case ExprIR::Kind::Lit:

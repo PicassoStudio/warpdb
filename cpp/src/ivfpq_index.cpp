@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "warpdb/v4_storage.hpp"
+#include "warpdb/vec_simd.hpp"
 
 namespace warpdb {
 
@@ -37,38 +38,11 @@ struct SplitMix64 {
 };
 
 inline float l2_sq(const float* __restrict a, const float* __restrict b, uint32_t d) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    uint32_t i = 0;
-    for (; i + 4u <= d; i += 4u) {
-        float d0 = a[i + 0u] - b[i + 0u];
-        float d1 = a[i + 1u] - b[i + 1u];
-        float d2 = a[i + 2u] - b[i + 2u];
-        float d3 = a[i + 3u] - b[i + 3u];
-        s0 += d0 * d0;
-        s1 += d1 * d1;
-        s2 += d2 * d2;
-        s3 += d3 * d3;
-    }
-    float s = (s0 + s1) + (s2 + s3);
-    for (; i < d; ++i) {
-        float diff = a[i] - b[i];
-        s += diff * diff;
-    }
-    return s;
+    return simd_l2_sq_f32(a, b, static_cast<int32_t>(d));
 }
 
 inline float dot_f32(const float* __restrict a, const float* __restrict b, uint32_t d) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    uint32_t i = 0;
-    for (; i + 4u <= d; i += 4u) {
-        s0 += a[i + 0u] * b[i + 0u];
-        s1 += a[i + 1u] * b[i + 1u];
-        s2 += a[i + 2u] * b[i + 2u];
-        s3 += a[i + 3u] * b[i + 3u];
-    }
-    float s = (s0 + s1) + (s2 + s3);
-    for (; i < d; ++i) s += a[i] * b[i];
-    return s;
+    return simd_dot_f32(a, b, static_cast<int32_t>(d));
 }
 
 inline void normalize_vec(float* v, uint32_t d) {
@@ -574,12 +548,22 @@ IvfPqBuildResult build_ivfpq_index_file(
         for (auto& w : workers) w.join();
     }
 
-    // 4. Encode all live vectors in parallel: assign coarse list + quantize residual per subspace
+    // 4. Encode all live vectors: try optional GPU encoder hook first, else multi-threaded CPU
     std::vector<uint32_t> row_list(n_live, 0);
     std::vector<uint8_t> row_codes(n_live * pq_m, 0);
+    bool encoded_on_gpu = false;
+    if (params.gpu_encode_hook) {
+        std::vector<float> compact_live(n_live * dim, 0.0f);
+        for (size_t i = 0; i < n_live; ++i) {
+            std::memcpy(compact_live.data() + i * dim, flat_vecs + list_offsets[live_rowids[i]], dim * sizeof(float));
+        }
+        encoded_on_gpu = params.gpu_encode_hook(
+            compact_live.data(), n_live, dim, centroids.data(), nlist,
+            codebooks.data(), pq_m, pq_ksub, norm_cosine, row_list, row_codes);
+    }
     unsigned int enc_threads = std::max(1u, std::min<unsigned int>(std::thread::hardware_concurrency(), 16u));
     if (n_live < 2048) enc_threads = 1;
-    {
+    if (!encoded_on_gpu) {
         std::vector<std::thread> workers;
         workers.reserve(enc_threads);
         for (unsigned int tid = 0; tid < enc_threads; ++tid) {
@@ -681,8 +665,322 @@ IvfPqBuildResult build_ivfpq_index_file(
     res.pq_m = static_cast<int32_t>(pq_m);
     res.pq_ksub = static_cast<int32_t>(pq_ksub);
     res.indexed_rows = static_cast<int64_t>(n_live);
+    res.indexed_base_rows = n_rows;
+    res.built_epoch = built_epoch;
     res.file_bytes = total_bytes;
     return res;
+}
+
+IvfPqBuildResult build_ivfpq_index_for_table(
+    const TableMeta& tm,
+    const ColumnMeta& col,
+    const IvfPqBuildParams& params,
+    const std::string& out_path) {
+    bool is_fvec = (col.dtype == WarpType::FIXED_VEC && col.vec_dim > 0);
+    bool is_list_f32 = (col.dtype == WarpType::LIST && col.children.size() == 1 &&
+                        col.children[0].dtype == WarpType::FLOAT32);
+    if (!is_fvec && !is_list_f32) {
+        throw std::runtime_error("IVF-PQ index requires FIXED_VEC or FLOAT32[] column (got " +
+                                 std::string(warp_type_name(col.dtype)) + ")");
+    }
+
+    struct SegSrc {
+        int32_t seg_id = 0;
+        int64_t num_rows = 0;
+        int64_t base_doc_id = 0;
+        std::shared_ptr<TableMeta> seg_tm;
+        std::string tomb_path;
+        bool is_shm = false;
+    };
+    std::vector<SegSrc> segs;
+    uint64_t built_epoch = tm.epoch;
+
+    if (!tm.is_inmem_shm && tm.format_version >= 4 && !tm.v4_root_dir.empty()) {
+        auto fresh = open_v4_table_meta(tm.v4_root_dir, tm.name);
+        built_epoch = fresh->epoch;
+        if (!fresh->segments.empty()) {
+            int64_t base_id = 0;
+            for (const auto& sref : fresh->segments) {
+                std::string sdir = tm.v4_root_dir + "/" + sref.rel_dir;
+                auto stm = open_table_meta(sdir, tm.name);
+                SegSrc ss;
+                ss.seg_id = sref.seg_id;
+                ss.num_rows = sref.num_rows;
+                ss.base_doc_id = base_id;
+                ss.seg_tm = stm;
+                if (!sref.tombstone_file.empty()) ss.tomb_path = sdir + "/" + sref.tombstone_file;
+                segs.push_back(std::move(ss));
+                base_id += sref.num_rows;
+            }
+        } else if (fresh->num_rows > 0 && !fresh->path.empty()) {
+            SegSrc ss;
+            ss.seg_id = 0;
+            ss.num_rows = fresh->num_rows;
+            ss.base_doc_id = 0;
+            ss.seg_tm = fresh;
+            if (!fresh->tombstone_file.empty()) ss.tomb_path = fresh->path + "/" + fresh->tombstone_file;
+            segs.push_back(std::move(ss));
+        }
+    } else {
+        SegSrc ss;
+        ss.seg_id = 0;
+        ss.num_rows = tm.num_rows;
+        ss.base_doc_id = 0;
+        ss.seg_tm = std::make_shared<TableMeta>(tm);
+        ss.is_shm = tm.is_inmem_shm;
+        if (!tm.tombstone_file.empty() && !tm.path.empty()) ss.tomb_path = tm.path + "/" + tm.tombstone_file;
+        segs.push_back(std::move(ss));
+    }
+
+    int64_t total_base_rows = 0;
+    for (const auto& ss : segs) total_base_rows += ss.num_rows;
+    if (total_base_rows <= 0) {
+        throw std::runtime_error("No rows available to build IVF-PQ index");
+    }
+
+    // Collect decoded float32 vectors + offsets + validity + combined tombstone across all segments.
+    // Note: decode to flat f32 with dense base doc_id indexing [0, total_base_rows).
+    std::vector<int32_t> offsets(static_cast<size_t>(total_base_rows) + 1, 0);
+    std::vector<uint8_t> valid(static_cast<size_t>(total_base_rows), 1);
+    std::vector<uint64_t> tomb(static_cast<size_t>((total_base_rows + 63) / 64), 0ULL);
+    std::vector<float> flat_vecs;
+    if (is_fvec) {
+        flat_vecs.reserve(static_cast<size_t>(total_base_rows) * static_cast<size_t>(col.vec_dim));
+    }
+
+    int64_t cur_doc = 0;
+    for (const auto& ss : segs) {
+        if (ss.num_rows <= 0) continue;
+        std::vector<uint64_t> seg_tomb;
+        if (!ss.tomb_path.empty()) {
+            int tfd = ::open(ss.tomb_path.c_str(), O_RDONLY);
+            if (tfd >= 0) {
+                struct stat st{};
+                if (::fstat(tfd, &st) == 0 && st.st_size > 0) {
+                    seg_tomb.resize(static_cast<size_t>((st.st_size + 7) / 8), 0ULL);
+                    ssize_t nr = ::pread(tfd, seg_tomb.data(), static_cast<size_t>(st.st_size), 0);
+                    (void)nr;
+                }
+                ::close(tfd);
+            }
+        }
+
+        const ColumnMeta* scm = nullptr;
+        bool seg_has_cids = false;
+        for (const auto& c : ss.seg_tm->columns) {
+            if (c.col_id > 0) { seg_has_cids = true; break; }
+        }
+        if (col.col_id > 0 && seg_has_cids) {
+            for (const auto& c : ss.seg_tm->columns) {
+                if (c.col_id == col.col_id) { scm = &c; break; }
+            }
+        }
+        if (!scm) {
+            int32_t ci = ss.seg_tm->find_col(col.name);
+            if (ci >= 0) scm = &ss.seg_tm->columns[static_cast<size_t>(ci)];
+        }
+
+        void* shm_ptr = nullptr;
+        size_t shm_size = 0;
+        if (ss.is_shm && ss.seg_tm->shm_fd >= 0) {
+            struct stat st{};
+            if (::fstat(ss.seg_tm->shm_fd, &st) == 0 && st.st_size > 0) {
+                shm_size = static_cast<size_t>(st.st_size);
+                shm_ptr = ::mmap(nullptr, shm_size, PROT_READ, MAP_SHARED, ss.seg_tm->shm_fd, 0);
+                if (shm_ptr == MAP_FAILED) shm_ptr = nullptr;
+            }
+        }
+
+        // Direct zero-copy mmap path for on-disk LIST<FLOAT32> segments (slice_disk_column skips nested columns)
+        if (!ss.is_shm && scm && scm->dtype == WarpType::LIST && scm->children.size() == 1 &&
+            scm->children[0].dtype == WarpType::FLOAT32) {
+            auto map_ro = [](const std::string& p, void*& ptr, size_t& sz) -> bool {
+                ptr = nullptr; sz = 0;
+                int fd = ::open(p.c_str(), O_RDONLY);
+                if (fd < 0) return false;
+                struct stat st{};
+                if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return false; }
+                void* m = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+                ::close(fd);
+                if (m == MAP_FAILED) return false;
+                ptr = m; sz = static_cast<size_t>(st.st_size);
+                return true;
+            };
+            void *off_p = nullptr, *ch_p = nullptr, *val_p = nullptr;
+            size_t off_sz = 0, ch_sz = 0, val_sz = 0;
+            bool ok_off = map_ro(ss.seg_tm->path + "/" + scm->data_file, off_p, off_sz);
+            bool ok_ch = map_ro(ss.seg_tm->path + "/" + scm->children[0].data_file, ch_p, ch_sz);
+            if (scm->has_nulls && !scm->valid_file.empty()) {
+                map_ro(ss.seg_tm->path + "/" + scm->valid_file, val_p, val_sz);
+            }
+            if (ok_off && ok_ch && off_sz >= static_cast<size_t>(ss.num_rows + 1) * 4ULL) {
+                const auto* s_offs = static_cast<const int32_t*>(off_p);
+                const auto* s_ch = static_cast<const float*>(ch_p);
+                const int64_t ch_floats = static_cast<int64_t>(ch_sz / sizeof(float));
+                const auto* s_val = static_cast<const uint8_t*>(val_p);
+                for (int64_t local_row = 0; local_row < ss.num_rows; ++local_row) {
+                    int64_t doc_id = cur_doc + local_row;
+                    if (!seg_tomb.empty()) {
+                        size_t sw = static_cast<size_t>(local_row >> 6);
+                        if (sw < seg_tomb.size() && ((seg_tomb[sw] >> (local_row & 63)) & 1ULL) != 0ULL) {
+                            tomb[static_cast<size_t>(doc_id >> 6)] |= (1ULL << (doc_id & 63));
+                            offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                            continue;
+                        }
+                    }
+                    if (s_val && static_cast<size_t>(local_row) < val_sz && s_val[static_cast<size_t>(local_row)] == 0U) {
+                        valid[static_cast<size_t>(doc_id)] = 0;
+                        offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                        continue;
+                    }
+                    int32_t s0 = s_offs[local_row];
+                    int32_t s1 = s_offs[local_row + 1];
+                    if (s0 >= 0 && s1 >= s0 && static_cast<int64_t>(s1) <= ch_floats) {
+                        flat_vecs.insert(flat_vecs.end(), s_ch + s0, s_ch + s1);
+                    } else {
+                        valid[static_cast<size_t>(doc_id)] = 0;
+                    }
+                    offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                }
+            }
+            if (off_p) ::munmap(off_p, off_sz);
+            if (ch_p) ::munmap(ch_p, ch_sz);
+            if (val_p) ::munmap(val_p, val_sz);
+            cur_doc += ss.num_rows;
+            continue;
+        }
+
+        constexpr int64_t kChunk = 32768;
+        for (int64_t start = 0; start < ss.num_rows; start += kChunk) {
+            int64_t cnt = std::min<int64_t>(kChunk, ss.num_rows - start);
+            ResultColumn rc;
+            if (scm) {
+                if (ss.is_shm) {
+                    if (shm_ptr) {
+                        slice_shm_column(static_cast<const uint8_t*>(shm_ptr), shm_size, *scm, start, cnt, scm->name, rc);
+                    }
+                } else {
+                    slice_disk_column(*ss.seg_tm, *scm, start, cnt, scm->name, rc);
+                }
+            }
+            std::vector<float> tmp_f32;
+            if (is_fvec) tmp_f32.resize(static_cast<size_t>(col.vec_dim));
+
+            for (int64_t off = 0; off < cnt; ++off) {
+                int64_t local_row = start + off;
+                int64_t doc_id = cur_doc + local_row;
+                if (!seg_tomb.empty()) {
+                    size_t sw = static_cast<size_t>(local_row >> 6);
+                    if (sw < seg_tomb.size() && ((seg_tomb[sw] >> (local_row & 63)) & 1ULL) != 0ULL) {
+                        tomb[static_cast<size_t>(doc_id >> 6)] |= (1ULL << (doc_id & 63));
+                        offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                        continue;
+                    }
+                }
+                if (!scm || (rc.nullable && static_cast<size_t>(off) < rc.valid.size() && rc.valid[static_cast<size_t>(off)] == 0)) {
+                    valid[static_cast<size_t>(doc_id)] = 0;
+                    offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                    continue;
+                }
+                if (rc.dtype == WarpType::FIXED_VEC) {
+                    size_t rb = vec_row_bytes(rc.vec_elem, rc.vec_dim);
+                    if ((static_cast<size_t>(off) + 1) * rb > rc.data.size()) {
+                        valid[static_cast<size_t>(doc_id)] = 0;
+                        offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                        continue;
+                    }
+                    decode_vec_row_to_f32(rc.data.data() + static_cast<size_t>(off) * rb, rc.vec_elem, rc.vec_dim, tmp_f32.data());
+                    flat_vecs.insert(flat_vecs.end(), tmp_f32.begin(), tmp_f32.end());
+                    offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                } else if (rc.dtype == WarpType::LIST && !rc.children.empty() &&
+                           (static_cast<size_t>(off) + 2) * 4 <= rc.data.size()) {
+                    int32_t s0 = 0, s1 = 0;
+                    std::memcpy(&s0, rc.data.data() + static_cast<size_t>(off) * 4, 4);
+                    std::memcpy(&s1, rc.data.data() + (static_cast<size_t>(off) + 1) * 4, 4);
+                    if (s0 >= 0 && s1 >= s0 && static_cast<size_t>(s1) * 4 <= rc.children[0].data.size()) {
+                        const float* fp = reinterpret_cast<const float*>(rc.children[0].data.data()) + s0;
+                        flat_vecs.insert(flat_vecs.end(), fp, fp + (s1 - s0));
+                    }
+                    offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                } else {
+                    valid[static_cast<size_t>(doc_id)] = 0;
+                    offsets[static_cast<size_t>(doc_id) + 1] = static_cast<int32_t>(flat_vecs.size());
+                }
+            }
+        }
+
+        if (shm_ptr) ::munmap(shm_ptr, shm_size);
+        cur_doc += ss.num_rows;
+    }
+
+    IvfPqBuildResult res = build_ivfpq_index_file(
+        total_base_rows,
+        offsets.data(),
+        flat_vecs.data(),
+        static_cast<int64_t>(flat_vecs.size()),
+        valid.data(),
+        tomb.data(),
+        built_epoch,
+        params,
+        out_path);
+    res.indexed_base_rows = total_base_rows;
+    res.built_epoch = built_epoch;
+    res.indexed_segs.reserve(segs.size());
+    for (const auto& ss : segs) {
+        res.indexed_segs.push_back({ss.seg_id, ss.num_rows, ss.base_doc_id});
+    }
+    return res;
+}
+
+bool is_table_index_structurally_valid(const TableMeta& tm, const TableIndexMeta& ix) {
+    if (ix.file_name.empty()) return false;
+    bool tbl_has_col_ids = false;
+    for (const auto& cm : tm.columns) {
+        if (cm.col_id > 0) { tbl_has_col_ids = true; break; }
+    }
+    // Check all indexed col_ids exist in current schema when table uses immutable col_ids
+    std::vector<int64_t> needed_cids = ix.col_ids;
+    if (needed_cids.empty() && ix.col_id > 0) needed_cids.push_back(ix.col_id);
+    if (tbl_has_col_ids && !needed_cids.empty()) {
+        for (int64_t cid : needed_cids) {
+            if (cid <= 0) continue;
+            bool found = false;
+            for (const auto& cm : tm.columns) {
+                if (cm.col_id == cid) { found = true; break; }
+            }
+            if (!found) return false;
+        }
+    } else {
+        // Legacy / v5 / SHM tables without immutable col_ids: validate by column name
+        if (!ix.col_names.empty()) {
+            for (const auto& cn : ix.col_names) {
+                if (tm.find_col(cn) < 0) return false;
+            }
+        } else if (!ix.col_name.empty() && tm.find_col(ix.col_name) < 0) {
+            return false;
+        }
+    }
+
+    // For SHM or non-v4 single-segment tables, fall back to built_epoch == tm.epoch
+    if (tm.is_inmem_shm || tm.format_version < 4 || tm.v4_root_dir.empty()) {
+        return ix.built_epoch == tm.epoch && ix.indexed_base_rows == tm.num_rows;
+    }
+
+    // For v4 tables: check every IndexedSegSpan still exists in tm.segments with identical num_rows
+    if (ix.indexed_segs.empty()) {
+        return ix.built_epoch == tm.epoch;
+    }
+    for (const auto& sp : ix.indexed_segs) {
+        bool ok = false;
+        for (const auto& sref : tm.segments) {
+            if (sref.seg_id == sp.seg_id && sref.num_rows == sp.num_rows) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return false;
+    }
+    return true;
 }
 
 void ivfpq_prepare_probe_and_luts(
@@ -770,7 +1068,9 @@ std::vector<IvfPqCandidate> search_ivfpq_cpu(
     int32_t nprobe,
     int32_t rerank_k,
     const uint64_t* tombstone,
-    int64_t tombstone_rows) {
+    int64_t tombstone_rows,
+    const uint64_t* allow_bits,
+    int64_t allow_rows) {
     std::vector<uint32_t> probe_lists;
     std::vector<float> luts;
     ivfpq_prepare_probe_and_luts(idx, query_vec, dim, nprobe, probe_lists, luts);
@@ -832,6 +1132,10 @@ std::vector<IvfPqCandidate> search_ivfpq_cpu(
                             ((tombstone[rid >> 6] >> (rid & 63)) & 1ULL) != 0ULL) {
                             continue;
                         }
+                        if (allow_bits && (static_cast<int64_t>(rid) >= allow_rows ||
+                            ((allow_bits[rid >> 6] >> (rid & 63)) & 1ULL) == 0ULL)) {
+                            continue;
+                        }
                         float dist = adc_dist(lut, codes + pos * pq_m);
                         if (lh.size() < cap) {
                             lh.push_back({dist, rid});
@@ -872,6 +1176,10 @@ std::vector<IvfPqCandidate> search_ivfpq_cpu(
                 uint32_t rid = rids[pos];
                 if (tombstone && static_cast<int64_t>(rid) < tombstone_rows &&
                     ((tombstone[rid >> 6] >> (rid & 63)) & 1ULL) != 0ULL) {
+                    continue;
+                }
+                if (allow_bits && (static_cast<int64_t>(rid) >= allow_rows ||
+                    ((allow_bits[rid >> 6] >> (rid & 63)) & 1ULL) == 0ULL)) {
                     continue;
                 }
                 float dist = adc_dist(lut, codes + pos * pq_m);

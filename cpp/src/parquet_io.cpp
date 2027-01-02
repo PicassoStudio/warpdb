@@ -2458,6 +2458,7 @@ void build_write_schema_rec(
         case WarpType::UUID: se.phys_type = 7; se.type_length = 16; break;
         case WarpType::INTERVAL: se.phys_type = 6; se.converted_type = 0; break;
         case WarpType::INET: se.phys_type = 6; se.converted_type = 0; break;
+        case WarpType::FIXED_VEC: se.phys_type = 6; se.converted_type = -1; break;
         case WarpType::FLOAT32: se.phys_type = 4; break;
         case WarpType::FLOAT64: se.phys_type = 5; break;
         case WarpType::DICT_STRING:
@@ -2590,6 +2591,12 @@ void emit_dremel_value_rec(
         uint32_t sl = static_cast<uint32_t>(sv.size());
         append_pod(acc.plain_vals, sl);
         acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
+    } else if (col.dtype == WarpType::FIXED_VEC) {
+        size_t rb = vec_row_bytes(col.vec_elem, col.vec_dim);
+        uint32_t sl = static_cast<uint32_t>(rb);
+        append_pod(acc.plain_vals, sl);
+        acc.plain_vals.insert(acc.plain_vals.end(), col.data.begin() + static_cast<ptrdiff_t>(row * static_cast<int64_t>(rb)),
+                              col.data.begin() + static_cast<ptrdiff_t>((row + 1) * static_cast<int64_t>(rb)));
     } else if (col.dtype == WarpType::BYTEA) {
         const auto& g = reinterpret_cast<const GermanString*>(col.data.data())[row];
         std::string sv = gs_decode(g, col.blob.data());

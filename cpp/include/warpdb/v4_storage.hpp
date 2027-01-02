@@ -16,6 +16,8 @@ struct V4ColSchema {
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool not_null = false;
     // Optional default literal for ALTER TABLE ADD COLUMN on existing rows
     bool has_default = false;
@@ -52,7 +54,8 @@ ResultTable v4_read_live_table(
     const std::string& dir_path,
     bool include_rowid = false,
     uint64_t* out_epoch = nullptr,
-    const std::vector<std::string>* projected_cols = nullptr);
+    const std::vector<std::string>* projected_cols = nullptr,
+    uint64_t* out_wal_frames = nullptr);
 
 // Read a single .warpdb v1/v2/v3 segment directory into a ResultTable (skipping optional tombstone)
 ResultTable read_segment_as_result(
@@ -108,8 +111,23 @@ int64_t v4_update_rowids(
     bool allow_wal = true,
     uint64_t expected_wal_frames = UINT64_MAX);
 
-// Persist updated ANN index metadata into a v4 manifest.json under exclusive DirFileLock.
-void v4_persist_indexes(const std::string& dir_path, const std::vector<TableIndexMeta>& indexes);
+// Atomically apply delete_rowids (M >= 0) AND insert_rows (K >= 0) in a single commit
+// under DirFileLock with strict (expected_epoch, expected_wal_frames) CAS.
+int64_t v4_apply_delta_atomic(
+    const std::string& dir_path,
+    const std::vector<int64_t>& delete_rowids,
+    const ResultTable& insert_rows,
+    std::shared_ptr<TableMeta>* out_tm = nullptr,
+    uint64_t expected_epoch = 0,
+    bool allow_wal = true,
+    uint64_t expected_wal_frames = UINT64_MAX);
+
+// Persist updated index metadata into a v4 manifest.json under exclusive DirFileLock.
+// When expected_epoch > 0, rejects concurrent manifest modification.
+void v4_persist_indexes(
+    const std::string& dir_path,
+    const std::vector<TableIndexMeta>& indexes,
+    uint64_t expected_epoch = 0);
 
 // Zero-copy mmap PK-to-rowid lookup on a .warpdb v4 table: scans segment key column(s) + live WAL
 // frames directly without materializing the base table or compiling a query. Returns true when handled
@@ -122,9 +140,43 @@ bool v4_find_rowids_by_key(
     uint64_t* out_epoch = nullptr,
     uint64_t* out_wal_frames = nullptr);
 
+// TOCTOU-free key matching + optional minimal row fetch under a single shared DirFileLock.
+// Populates out_matches with (target_encoded_rowid, probe_row_idx) pairs and, when fetch_matched_rows
+// is true, fetches ONLY the matched target rows in out_matched_rows (order aligned to out_matches).
+bool v4_match_rowids_by_key_and_fetch(
+    const std::string& dir_path,
+    const std::vector<std::string>& key_col_names,
+    const ResultTable& probe_keys,
+    std::vector<std::pair<int64_t, size_t>>& out_matches,
+    bool fetch_matched_rows,
+    ResultTable* out_matched_rows = nullptr,
+    uint64_t* out_epoch = nullptr,
+    uint64_t* out_wal_frames = nullptr);
+
+// Lightweight live delta snapshot for retrieval indexes (WFTS0001 / WIVF0001) without full SHM materialization.
+struct V4IndexLiveSnapshot {
+    uint64_t epoch = 0;
+    uint64_t wal_frames = 0;
+    int64_t base_live_rows = 0;
+    int64_t base_deleted_rows = 0;
+    int64_t delta_live_rows = 0;
+    // Per indexed segment effective tombstone bitmap (combining segment tomb_file + uncheckpointed WAL deletes)
+    std::vector<std::vector<uint64_t>> seg_effective_tombstones;
+    // Disjoint unindexed rows (post-index segments + live WAL rows) with synthetic __warp_rowid__ int64 last col
+    ResultTable delta_rows;
+};
+
+V4IndexLiveSnapshot v4_read_index_live_snapshot(
+    const std::string& dir_path,
+    const TableIndexMeta& ix,
+    const std::vector<std::string>& projected_cols);
+
 // Schema evolution & maintenance (all atomic manifest epoch commits)
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);
-std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name);
+std::shared_ptr<TableMeta> v4_alter_drop_column(
+    const std::string& dir_path,
+    const std::string& col_name,
+    bool preserve_files = false);
 std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name);
 void v4_rename_table(
     const std::string& old_dir,

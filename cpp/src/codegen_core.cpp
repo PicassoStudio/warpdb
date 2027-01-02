@@ -5822,6 +5822,96 @@ static inline double warp_vec_cosine_fixed(const T* __restrict a, const T* __res
     double denom = std::sqrt(static_cast<double>(aa)) * q_norm;
     return (denom > 0.0) ? (static_cast<double>(dot) / denom) : 0.0;
 }
+static inline float warp_f16_to_f32_jit(uint16_t h) {
+    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) out = sign;
+        else { exp = 1; while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; } mant &= 0x03FFu; out = sign | ((exp + 112u) << 23) | (mant << 13); }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f; std::memcpy(&f, &out, 4); return f;
+}
+// Zero-header FIXED_VEC distance/similarity helper for F32 (0), F16 (1), Q8_0 (2), B1 (3)
+// metric: 0 = COSINE, 1 = L2, 2 = DOT; q_kind: 6=f32, 7=q8_0, 8=f16, 9=b1
+static inline double warp_fvec_score(
+    const uint8_t* __restrict row,
+    int32_t elem,
+    int32_t dim,
+    const uint8_t* __restrict q_raw,
+    int32_t q_kind,
+    int32_t metric) {
+    if (!row || !q_raw || dim <= 0) return 0.0;
+    if (elem == 0 && q_kind == 6) {
+        const float* a = reinterpret_cast<const float*>(row);
+        const float* b = reinterpret_cast<const float*>(q_raw);
+        if (metric == 2) return warp_vec_dot_ptr<float>(a, dim, b, dim);
+        if (metric == 1) return warp_vec_l2_ptr<float>(a, dim, b, dim);
+        return warp_vec_cosine_ptr<float>(a, dim, b, dim);
+    }
+    if (elem == 2 && q_kind == 7) {
+        float sa = 0.0f, sb = 0.0f, na = 0.0f, nb = 0.0f;
+        std::memcpy(&sa, row, 4); std::memcpy(&na, row + 4, 4);
+        std::memcpy(&sb, q_raw, 4); std::memcpy(&nb, q_raw + 4, 4);
+        if (sa == 0.0f || sb == 0.0f) return 0.0;
+        const int8_t* qa = reinterpret_cast<const int8_t*>(row + 16);
+        const int8_t* qb = reinterpret_cast<const int8_t*>(q_raw + 16);
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, i = 0;
+        for (; i + 4 <= dim; i += 4) {
+            s0 += static_cast<int32_t>(qa[i])     * static_cast<int32_t>(qb[i]);
+            s1 += static_cast<int32_t>(qa[i + 1]) * static_cast<int32_t>(qb[i + 1]);
+            s2 += static_cast<int32_t>(qa[i + 2]) * static_cast<int32_t>(qb[i + 2]);
+            s3 += static_cast<int32_t>(qa[i + 3]) * static_cast<int32_t>(qb[i + 3]);
+        }
+        int32_t acc = (s0 + s1) + (s2 + s3);
+        for (; i < dim; ++i) acc += static_cast<int32_t>(qa[i]) * static_cast<int32_t>(qb[i]);
+        double cos_v = static_cast<double>(acc) * static_cast<double>(sa) * static_cast<double>(sb);
+        if (metric == 0) return cos_v;
+        double da = (na > 0.0f) ? static_cast<double>(na) : 1.0;
+        double db = (nb > 0.0f) ? static_cast<double>(nb) : 1.0;
+        if (metric == 2) return cos_v * da * db;
+        double d2 = da * da + db * db - 2.0 * cos_v * da * db;
+        return std::sqrt(d2 > 0.0 ? d2 : 0.0);
+    }
+    if (elem == 3 && q_kind == 9) {
+        const uint64_t* a = reinterpret_cast<const uint64_t*>(row);
+        const uint64_t* b = reinterpret_cast<const uint64_t*>(q_raw);
+        int32_t words = (dim + 63) >> 6;
+        uint32_t ham = 0;
+        for (int32_t w = 0; w < words; ++w) ham += static_cast<uint32_t>(__builtin_popcountll(a[w] ^ b[w]));
+        if (metric == 1) return static_cast<double>(ham);
+        return 1.0 - (2.0 * static_cast<double>(ham) / static_cast<double>(dim));
+    }
+    // General F32/F16/Q8_0/B1 cross-conversion fallback
+    float sa = 0.0f, na = 1.0f, sb = 0.0f, nb = 1.0f;
+    if (elem == 2) { std::memcpy(&sa, row, 4); std::memcpy(&na, row + 4, 4); if (na <= 0.0f) na = 1.0f; }
+    if (q_kind == 7) { std::memcpy(&sb, q_raw, 4); std::memcpy(&nb, q_raw + 4, 4); if (nb <= 0.0f) nb = 1.0f; }
+    double dot = 0.0, aa = 0.0, bb = 0.0, l2 = 0.0;
+    for (int32_t i = 0; i < dim; ++i) {
+        double x = 0.0, y = 0.0;
+        if (elem == 0) x = static_cast<double>(reinterpret_cast<const float*>(row)[i]);
+        else if (elem == 1) x = static_cast<double>(warp_f16_to_f32_jit(reinterpret_cast<const uint16_t*>(row)[i]));
+        else if (elem == 2) x = static_cast<double>(reinterpret_cast<const int8_t*>(row + 16)[i]) * static_cast<double>(sa) * static_cast<double>(na);
+        else x = ((reinterpret_cast<const uint64_t*>(row)[i >> 6] >> (i & 63)) & 1ULL) ? 1.0 : -1.0;
+
+        if (q_kind == 6) y = static_cast<double>(reinterpret_cast<const float*>(q_raw)[i]);
+        else if (q_kind == 8) y = static_cast<double>(warp_f16_to_f32_jit(reinterpret_cast<const uint16_t*>(q_raw)[i]));
+        else if (q_kind == 7) y = static_cast<double>(reinterpret_cast<const int8_t*>(q_raw + 16)[i]) * static_cast<double>(sb) * static_cast<double>(nb);
+        else y = ((reinterpret_cast<const uint64_t*>(q_raw)[i >> 6] >> (i & 63)) & 1ULL) ? 1.0 : -1.0;
+
+        dot += x * y; aa += x * x; bb += y * y;
+        double d = x - y; l2 += d * d;
+    }
+    if (metric == 2) return dot;
+    if (metric == 1) return std::sqrt(l2);
+    double denom = std::sqrt(aa * bb);
+    return (denom > 0.0) ? (dot / denom) : 0.0;
+}
 )";
     }
     if (uses_spill_) {
@@ -6709,6 +6799,19 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _dgs.data(), _dgs.size() * sizeof(DiskGS), "
                      << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
                      << ", _blob.data(), _blob.size());\n";
+            } else if (oc.expr->dtype == WarpType::FIXED_VEC) {
+                int32_t vd = oc.vec_dim > 0 ? oc.vec_dim : oc.expr->vec_dim;
+                VecElem ve = (oc.vec_dim > 0) ? oc.vec_elem : oc.expr->vec_elem;
+                size_t rb = vec_row_bytes(ve, vd);
+                out_ << "        const size_t _rb = " << rb << "ULL;\n"
+                     << "        WarpVec<uint8_t> _buf(n_out * _rb);\n"
+                     << "        if (!_buf.empty()) std::memset(_buf.data(), 0, _buf.size());\n"
+                     << "        for (size_t i = 0; i < n_out; ++i) {\n"
+                     << "            if (rows[i].c" << oi << ") std::memcpy(_buf.data() + i * _rb, rows[i].c" << oi << ", _rb);\n"
+                     << "        }\n"
+                     << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _buf.data(), _buf.size(), "
+                     << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
+                     << ", nullptr, 0);\n";
             } else if (is_nested(oc.expr->dtype)) {
                 out_ << "        WarpVec<uint8_t> _nbuf;\n"
                      << "        for (size_t i = 0; i < n_out; ++i) {\n"
@@ -6842,6 +6945,19 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = rows[i].c" << oi << ".len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
                      << "            _need = _align64(_need + _dlen_" << vi << ");\n"
                      << "            _need = _align64(_need + _blen_" << vi << ");\n";
+            } else if (oc.expr->dtype == WarpType::FIXED_VEC) {
+                int32_t vd = oc.vec_dim > 0 ? oc.vec_dim : oc.expr->vec_dim;
+                VecElem ve = (oc.vec_dim > 0) ? oc.vec_elem : oc.expr->vec_elem;
+                size_t rb = vec_row_bytes(ve, vd);
+                out_ << "        const size_t _rb = " << rb << "ULL;\n"
+                     << "        WarpVec<uint8_t> _buf(n_out * _rb);\n"
+                     << "        if (!_buf.empty()) std::memset(_buf.data(), 0, _buf.size());\n"
+                     << "        for (size_t i = 0; i < n_out; ++i) {\n"
+                     << "            if (rows[i].c" << oi << ") std::memcpy(_buf.data() + i * _rb, rows[i].c" << oi << ", _rb);\n"
+                     << "        }\n"
+                     << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _buf.data(), _buf.size(), "
+                     << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
+                     << ", nullptr, 0);\n";
             } else if (is_nested(oc.expr->dtype)) {
                 out_ << "            std::vector<uint8_t> _nbuf_" << vi << ";\n"
                      << "            for (size_t i = 0; i < n_out; ++i) {\n"
@@ -6908,6 +7024,19 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                        else { _dp[i].offset = _bpos; std::memcpy(_bp + _bpos, g.ptr, g.len); _bpos += g.len; }\n"
                      << "                    }\n"
                      << "                    _cur = _align64(_cur + _blen_" << vi << ");\n";
+            } else if (oc.expr->dtype == WarpType::FIXED_VEC) {
+                int32_t vd = oc.vec_dim > 0 ? oc.vec_dim : oc.expr->vec_dim;
+                VecElem ve = (oc.vec_dim > 0) ? oc.vec_elem : oc.expr->vec_elem;
+                size_t rb = vec_row_bytes(ve, vd);
+                out_ << "        const size_t _rb = " << rb << "ULL;\n"
+                     << "        WarpVec<uint8_t> _buf(n_out * _rb);\n"
+                     << "        if (!_buf.empty()) std::memset(_buf.data(), 0, _buf.size());\n"
+                     << "        for (size_t i = 0; i < n_out; ++i) {\n"
+                     << "            if (rows[i].c" << oi << ") std::memcpy(_buf.data() + i * _rb, rows[i].c" << oi << ", _rb);\n"
+                     << "        }\n"
+                     << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _buf.data(), _buf.size(), "
+                     << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
+                     << ", nullptr, 0);\n";
             } else if (is_nested(oc.expr->dtype)) {
                 out_ << "                    if (_dlen_" << vi << " > 0) std::memcpy(g_out_shm_base + _cur, _nbuf_" << vi << ".data(), _dlen_" << vi << ");\n"
                      << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n";
@@ -7050,6 +7179,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); warp_print_json_str(_ib, _in); }\n";
         } else if (dt == WarpType::INET) {
             out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); warp_print_json_str(_ib, _in); }\n";
+        } else if (dt == WarpType::FIXED_VEC) {
+            out_ << ind << "std::fputs(\"[]\", stdout);\n";
         } else if (dt == WarpType::BYTEA) {
             out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); warp_print_json_str(_hp, _hg.len); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
@@ -7113,6 +7244,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); cells[i][" << vi << "].assign(_ib, _in); }\n";
             } else if (dt == WarpType::INET) {
                 out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); cells[i][" << vi << "].assign(_ib, _in); }\n";
+            } else if (dt == WarpType::FIXED_VEC) {
+                out_ << ind << "cells[i][" << vi << "] = \"<vector>\";\n";
             } else if (dt == WarpType::BYTEA) {
                 out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); cells[i][" << vi << "].assign(_hp, _hg.len); }\n";
             } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
@@ -7179,6 +7312,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); warp_print_csv_str(_ib, _in); }\n";
         } else if (dt == WarpType::INET) {
             out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); warp_print_csv_str(_ib, _in); }\n";
+        } else if (dt == WarpType::FIXED_VEC) {
+            out_ << ind << "std::fputs(\"[]\", stdout);\n";
         } else if (dt == WarpType::BYTEA) {
             out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); warp_print_csv_str(_hp, _hg.len); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
@@ -7706,6 +7841,8 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = warp_parse_uuid_cstr(fields[" << fidx << "]);\n";
         } else if (kv.second == WarpType::INTERVAL) {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = warp_parse_interval_cstr(fields[" << fidx << "]);\n";
+        } else if (kv.second == WarpType::FIXED_VEC) {
+            os << "        (void)nf;\n";
         } else {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(fields[" << fidx << "], nullptr, 10));\n";
         }
@@ -7835,6 +7972,10 @@ void Codegen::emit_jit_entry_fn() {
          << "    int64_t rg_size = ctx->tables[0].row_group_size > 0 ? ctx->tables[0].row_group_size : " << p_.probe_table->row_group_size << "LL;\n";
     for (const auto& kv : p_.params) {
         out_ << "    " << cpp_type_name(kv.second) << " param_" << kv.first << "{};\n";
+        if (kv.second == WarpType::FIXED_VEC) {
+            out_ << "    [[maybe_unused]] int32_t param_" << kv.first << "_kind = 0;\n";
+            out_ << "    [[maybe_unused]] int32_t param_" << kv.first << "_dim = 0;\n";
+        }
     }
     if (!p_.params.empty()) {
         out_ << "    for (uint32_t _pi = 0; _pi < ctx->n_params; ++_pi) {\n"
@@ -7845,6 +7986,10 @@ void Codegen::emit_jit_entry_fn() {
                 out_ << "            param_" << kv.first << " = gs_lit(_p.sval ? _p.sval : \"\", static_cast<uint32_t>(_p.slen));\n";
             } else if (kv.second == WarpType::INET) {
                 out_ << "            param_" << kv.first << " = warp_parse_inet_bytes(_p.sval ? _p.sval : \"\", _p.slen);\n";
+            } else if (kv.second == WarpType::FIXED_VEC) {
+                out_ << "            param_" << kv.first << " = reinterpret_cast<const uint8_t*>(_p.sval);\n"
+                     << "            param_" << kv.first << "_kind = _p.kind;\n"
+                     << "            param_" << kv.first << "_dim = static_cast<int32_t>(_p.ival);\n";
             } else if (is_float(kv.second)) {
                 out_ << "            param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.dval);\n";
             } else if (kv.second == WarpType::DECIMAL128) {

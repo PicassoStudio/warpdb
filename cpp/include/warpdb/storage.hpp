@@ -94,6 +94,8 @@ struct ColumnMeta {
     int32_t phys_scale = 0;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool has_nulls = false;
     PhysEncoding phys_encoding = PhysEncoding::RAW;
     bool is_sorted = false;
@@ -110,6 +112,8 @@ struct ColumnMeta {
         td.field_name = name;
         td.decimal_precision = decimal_precision;
         td.decimal_scale = decimal_scale;
+        td.vec_dim = vec_dim;
+        td.vec_elem = vec_elem;
         td.children.reserve(children.size());
         for (const auto& ch : children) td.children.push_back(ch.to_type_desc());
         return td;
@@ -124,19 +128,39 @@ struct SegmentRef {
     int64_t deleted_count = 0;
 };
 
+struct IndexedSegSpan {
+    int32_t seg_id = 0;
+    int64_t num_rows = 0;
+    int64_t base_doc_id = 0;
+};
+
 struct TableIndexMeta {
     std::string name;
     std::string col_name;
-    std::string index_type; // "ivfpq"
+    std::string index_type; // "ivfpq" | "fts"
     std::string metric;     // "cosine", "l2", "ip"
     std::string file_name;  // relative to table root dir (or absolute for in-mem shm cache)
     int64_t col_id = 0;
+    // Multi-column support (FTS multi-field BM25F; 1-element for ivfpq)
+    std::vector<std::string> col_names;
+    std::vector<int64_t> col_ids;
+    std::vector<float> field_weights;
     uint64_t built_epoch = 0;
     int64_t indexed_base_rows = 0;
+    std::vector<IndexedSegSpan> indexed_segs;
+    // FTS string options
+    std::string tokenizer = "tech_code"; // "tech_code" | "unicode" | "whitespace"
+    std::string stemmer = "none";        // "none" | "light" | "porter"
+    std::string stopwords = "none";      // "none" | "en"
+    // 4-byte fields packed contiguously
+    int32_t indexed_seg_count = 0;
     int32_t nlist = 0;
     int32_t pq_m = 0;
     int32_t dim = 0;
+    float bm25_k1 = 1.2f;
+    float bm25_b = 0.75f;
     int32_t reserved = 0;
+    bool store_positions = false;
 };
 
 struct TableMeta {
@@ -203,6 +227,8 @@ struct ResultColumn {
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool nullable = false;
     int64_t num_values = -1;     // >= 0 overrides parent num_rows for LIST/MAP child columns
     std::vector<uint8_t> data;   // raw typed values (GermanString[n], int32[n] for DICT_STRING, int32[n+1] offsets for LIST/MAP)
@@ -217,6 +243,8 @@ struct ResultColumn {
         td.field_name = name;
         td.decimal_precision = decimal_precision;
         td.decimal_scale = decimal_scale;
+        td.vec_dim = vec_dim;
+        td.vec_elem = vec_elem;
         td.children.reserve(children.size());
         for (const auto& ch : children) td.children.push_back(ch.to_type_desc());
         return td;

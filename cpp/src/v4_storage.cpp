@@ -35,8 +35,9 @@ namespace {
 constexpr uint32_t kWalMagic = 0x314C4157U;       // "WAL1" (insert)
 constexpr uint32_t kWalDeleteMagic = 0x31444C57U; // "WLD1" (delete)
 constexpr uint32_t kWalUpdateMagic = 0x31554C57U; // "WLU1" (atomic delete + insert)
-constexpr uint32_t kWalVersion = 1U;
+constexpr uint32_t kWalVersion = 2U;
 constexpr int64_t kWalAutoFlushRows = 4096;
+constexpr uint64_t kWalAutoFlushBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr int64_t kDefaultLockTimeoutMs = 10000;
 constexpr int64_t kRowidWalBit = (1LL << 62);
 constexpr int64_t kRowidLocalMask = ((1LL << 36) - 1);
@@ -275,8 +276,12 @@ std::string serialize_manifest_json(const V4Manifest& m) {
            << ", \"col_id\": " << c.col_id
            << ", \"dtype\": \"" << warp_type_name(c.dtype) << "\""
            << ", \"decimal_precision\": " << c.decimal_precision
-           << ", \"decimal_scale\": " << c.decimal_scale
-           << ", \"not_null\": " << (c.not_null ? "true" : "false")
+           << ", \"decimal_scale\": " << c.decimal_scale;
+        if (c.dtype == WarpType::FIXED_VEC) {
+            os << ", \"vec_elem\": " << json_escape(vec_elem_name(c.vec_elem))
+               << ", \"vec_dim\": " << c.vec_dim;
+        }
+        os << ", \"not_null\": " << (c.not_null ? "true" : "false")
            << ", \"has_default\": " << (c.has_default ? "true" : "false")
            << ", \"default_is_null\": " << (c.default_is_null ? "true" : "false")
            << ", \"default_i64\": " << c.default_i64
@@ -306,14 +311,38 @@ std::string serialize_manifest_json(const V4Manifest& m) {
                << ", \"col_name\": " << json_escape(ix.col_name)
                << ", \"col_id\": " << ix.col_id
                << ", \"index_type\": " << json_escape(ix.index_type)
-               << ", \"metric\": " << json_escape(ix.metric)
                << ", \"file_name\": " << json_escape(ix.file_name)
                << ", \"built_epoch\": " << ix.built_epoch
                << ", \"indexed_base_rows\": " << ix.indexed_base_rows
-               << ", \"nlist\": " << ix.nlist
-               << ", \"pq_m\": " << ix.pq_m
-               << ", \"dim\": " << ix.dim
-               << "}";
+               << ", \"indexed_seg_count\": " << ix.indexed_seg_count;
+            if (!ix.indexed_segs.empty()) {
+                os << ", \"indexed_segs\": [";
+                for (size_t si = 0; si < ix.indexed_segs.size(); ++si) {
+                    if (si) os << ",";
+                    os << "[" << ix.indexed_segs[si].seg_id << "," << ix.indexed_segs[si].num_rows << "," << ix.indexed_segs[si].base_doc_id << "]";
+                }
+                os << "]";
+            }
+            if (ix.index_type == "fts") {
+                os << ", \"col_names\": [";
+                for (size_t ci = 0; ci < ix.col_names.size(); ++ci) { if (ci) os << ","; os << json_escape(ix.col_names[ci]); }
+                os << "], \"col_ids\": [";
+                for (size_t ci = 0; ci < ix.col_ids.size(); ++ci) { if (ci) os << ","; os << ix.col_ids[ci]; }
+                os << "], \"field_weights\": [";
+                for (size_t ci = 0; ci < ix.field_weights.size(); ++ci) { if (ci) os << ","; os << ix.field_weights[ci]; }
+                os << "], \"tokenizer\": " << json_escape(ix.tokenizer)
+                   << ", \"stemmer\": " << json_escape(ix.stemmer)
+                   << ", \"stopwords\": " << json_escape(ix.stopwords)
+                   << ", \"bm25_k1\": " << ix.bm25_k1
+                   << ", \"bm25_b\": " << ix.bm25_b
+                   << ", \"store_positions\": " << (ix.store_positions ? "true" : "false");
+            } else {
+                os << ", \"metric\": " << json_escape(ix.metric)
+                   << ", \"nlist\": " << ix.nlist
+                   << ", \"pq_m\": " << ix.pq_m
+                   << ", \"dim\": " << ix.dim;
+            }
+            os << "}";
             if (i + 1 < m.indexes.size()) os << ",";
             os << "\n";
         }
@@ -345,6 +374,11 @@ V4Manifest parse_manifest_file(const std::string& dir_path) {
             c.dtype = parse_warp_type(cj.at("dtype").sval);
             if (cj.has("decimal_precision")) c.decimal_precision = static_cast<int32_t>(cj.at("decimal_precision").as_int());
             if (cj.has("decimal_scale")) c.decimal_scale = static_cast<int32_t>(cj.at("decimal_scale").as_int());
+            if (cj.has("vec_dim") && !cj.at("vec_dim").is_null()) c.vec_dim = static_cast<int32_t>(cj.at("vec_dim").as_int());
+            if (cj.has("vec_elem") && cj.at("vec_elem").is_string()) {
+                const auto& ve = cj.at("vec_elem").sval;
+                c.vec_elem = parse_vec_elem(ve.data(), ve.size());
+            }
             if (cj.has("not_null")) c.not_null = cj.at("not_null").bval;
             if (cj.has("has_default")) c.has_default = cj.at("has_default").bval;
             if (cj.has("default_is_null")) c.default_is_null = cj.at("default_is_null").bval;
@@ -380,17 +414,59 @@ V4Manifest parse_manifest_file(const std::string& dir_path) {
         for (const auto& ij : root.at("indexes").arr) {
             TableIndexMeta ix;
             ix.name = ij.at("name").sval;
-            ix.col_name = ij.at("col_name").sval;
+            ix.col_name = ij.has("col_name") ? ij.at("col_name").sval : "";
             ix.index_type = ij.has("index_type") ? ij.at("index_type").sval : "ivfpq";
             ix.metric = ij.has("metric") ? ij.at("metric").sval : "cosine";
             ix.file_name = ij.at("file_name").sval;
             validate_safe_meta_filename(ix.file_name, "manifest index file_name");
             if (ij.has("col_id")) ix.col_id = ij.at("col_id").as_int();
+            if (ij.has("col_names") && ij.at("col_names").is_array()) {
+                for (const auto& cn : ij.at("col_names").arr) ix.col_names.push_back(cn.sval);
+            }
+            if (ij.has("col_ids") && ij.at("col_ids").is_array()) {
+                for (const auto& cid : ij.at("col_ids").arr) ix.col_ids.push_back(cid.as_int());
+            }
+            if (ij.has("field_weights") && ij.at("field_weights").is_array()) {
+                for (const auto& fw : ij.at("field_weights").arr) ix.field_weights.push_back(static_cast<float>(fw.as_double()));
+            }
+            if (ix.col_names.empty() && !ix.col_name.empty()) ix.col_names.push_back(ix.col_name);
+            if (ix.col_ids.empty() && ix.col_id > 0) ix.col_ids.push_back(ix.col_id);
+            if (ix.col_ids.size() < ix.col_names.size()) {
+                ix.col_ids.resize(ix.col_names.size(), 0);
+                for (size_t ci = 0; ci < ix.col_names.size(); ++ci) {
+                    if (ix.col_ids[ci] <= 0) {
+                        std::string lo = to_lower(ix.col_names[ci]);
+                        for (const auto& sc : m.schema) {
+                            if (to_lower(sc.name) == lo && sc.col_id > 0) { ix.col_ids[ci] = sc.col_id; break; }
+                        }
+                    }
+                }
+                if (ix.col_id <= 0 && !ix.col_ids.empty()) ix.col_id = ix.col_ids[0];
+            }
+            if (ix.field_weights.empty() && !ix.col_names.empty()) ix.field_weights.assign(ix.col_names.size(), 1.0f);
             if (ij.has("built_epoch")) ix.built_epoch = static_cast<uint64_t>(ij.at("built_epoch").as_int());
             if (ij.has("indexed_base_rows")) ix.indexed_base_rows = ij.at("indexed_base_rows").as_int();
+            if (ij.has("indexed_seg_count")) ix.indexed_seg_count = static_cast<int32_t>(ij.at("indexed_seg_count").as_int());
+            if (ij.has("indexed_segs") && ij.at("indexed_segs").is_array()) {
+                for (const auto& sj : ij.at("indexed_segs").arr) {
+                    if (sj.is_array() && sj.arr.size() >= 3) {
+                        ix.indexed_segs.push_back({static_cast<int32_t>(sj.arr[0].as_int()), sj.arr[1].as_int(), sj.arr[2].as_int()});
+                    }
+                }
+            }
+            if (ix.indexed_segs.empty() && ix.indexed_base_rows > 0 && !m.segments.empty()) {
+                ix.indexed_segs.push_back({m.segments[0].seg_id, ix.indexed_base_rows, 0});
+                ix.indexed_seg_count = 1;
+            }
             if (ij.has("nlist")) ix.nlist = static_cast<int32_t>(ij.at("nlist").as_int());
             if (ij.has("pq_m")) ix.pq_m = static_cast<int32_t>(ij.at("pq_m").as_int());
             if (ij.has("dim")) ix.dim = static_cast<int32_t>(ij.at("dim").as_int());
+            if (ij.has("tokenizer") && ij.at("tokenizer").is_string()) ix.tokenizer = ij.at("tokenizer").sval;
+            if (ij.has("stemmer") && ij.at("stemmer").is_string()) ix.stemmer = ij.at("stemmer").sval;
+            if (ij.has("stopwords") && ij.at("stopwords").is_string()) ix.stopwords = ij.at("stopwords").sval;
+            if (ij.has("bm25_k1")) ix.bm25_k1 = static_cast<float>(ij.at("bm25_k1").as_double());
+            if (ij.has("bm25_b")) ix.bm25_b = static_cast<float>(ij.at("bm25_b").as_double());
+            if (ij.has("store_positions")) ix.store_positions = ij.at("store_positions").bval;
             m.indexes.push_back(std::move(ix));
         }
     }
@@ -463,9 +539,14 @@ std::vector<uint8_t> serialize_result_for_wal(const ResultTable& rt) {
     put_u32(payload, static_cast<uint32_t>(rt.columns.size()));
     for (const auto& c : rt.columns) {
         put_str(payload, c.name);
+        put_i64(payload, c.col_id);
         put_u32(payload, static_cast<uint32_t>(c.dtype));
         put_i32(payload, c.decimal_precision);
         put_i32(payload, c.decimal_scale);
+        if (c.dtype == WarpType::FIXED_VEC) {
+            put_u32(payload, static_cast<uint32_t>(c.vec_elem));
+            put_i32(payload, c.vec_dim);
+        }
         put_u32(payload, c.nullable ? 1U : 0U);
         put_u64(payload, static_cast<uint64_t>(c.data.size()));
         if (!c.data.empty()) {
@@ -491,7 +572,7 @@ std::vector<uint8_t> serialize_result_for_wal(const ResultTable& rt) {
     return payload;
 }
 
-bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& out) {
+bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& out, uint32_t wal_ver = 1U) {
     BinReader br{data, len, 0};
     if (!br.read_i64(out.num_rows)) return false;
     if (out.num_rows < 0) return false;
@@ -504,18 +585,28 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
     for (uint32_t ci = 0; ci < ncols; ++ci) {
         ResultColumn c;
         if (!br.read_str(c.name)) return false;
+        if (wal_ver >= 2U) {
+            if (!br.read_i64(c.col_id)) return false;
+        }
         uint32_t dt = 0, nul = 0;
         if (!br.read_u32(dt)) return false;
-        if (dt > static_cast<uint32_t>(WarpType::INET)) return false;
+        if (dt > static_cast<uint32_t>(WarpType::FIXED_VEC)) return false;
         c.dtype = static_cast<WarpType>(dt);
         if (is_nested(c.dtype)) return false;
         if (!br.read_i32(c.decimal_precision)) return false;
         if (!br.read_i32(c.decimal_scale)) return false;
+        if (c.dtype == WarpType::FIXED_VEC) {
+            if (wal_ver < 2U) return false;
+            uint32_t ve = 0;
+            if (!br.read_u32(ve) || ve > static_cast<uint32_t>(VecElem::B1)) return false;
+            if (!br.read_i32(c.vec_dim) || c.vec_dim <= 0 || c.vec_dim > kMaxVecDim) return false;
+            c.vec_elem = static_cast<VecElem>(ve);
+        }
         if (!br.read_u32(nul)) return false;
         c.nullable = (nul != 0);
         uint64_t dsz = 0, vsz = 0, bsz = 0;
         if (!br.read_u64(dsz) || dsz > static_cast<uint64_t>(br.n - br.off)) return false;
-        size_t isz = warp_type_itemsize(c.dtype);
+        size_t isz = col_row_bytes(c.dtype, c.vec_elem, c.vec_dim);
         if (isz > 0 && (nrows_u64 > std::numeric_limits<uint64_t>::max() / isz || dsz != nrows_u64 * isz)) {
             return false;
         }
@@ -606,7 +697,8 @@ bool deserialize_update_from_wal(
     const uint8_t* data,
     size_t len,
     std::vector<int64_t>& out_rowids,
-    ResultTable& out_rows) {
+    ResultTable& out_rows,
+    uint32_t wal_ver = 1U) {
     BinReader br{data, len, 0};
     uint64_t n = 0;
     if (!br.read_u64(n)) return false;
@@ -615,7 +707,7 @@ bool deserialize_update_from_wal(
     for (uint64_t i = 0; i < n; ++i) {
         if (!br.read_i64(out_rowids[static_cast<size_t>(i)])) return false;
     }
-    return deserialize_result_from_wal(data + br.off, len - br.off, out_rows);
+    return deserialize_result_from_wal(data + br.off, len - br.off, out_rows, wal_ver);
 }
 
 std::vector<WalFrame> read_wal_frames(
@@ -639,7 +731,7 @@ std::vector<WalFrame> read_wal_frames(
         std::memcpy(&psz, raw.data() + pos + 16, 4);
         std::memcpy(&crc, raw.data() + pos + 20, 4);
         bool known_magic = (magic == kWalMagic || magic == kWalDeleteMagic || magic == kWalUpdateMagic);
-        if (!known_magic || ver != kWalVersion) break; // stop on corrupt/trailing garbage
+        if (!known_magic || (ver != 1U && ver != kWalVersion)) break; // stop on corrupt/trailing garbage
         if (static_cast<size_t>(psz) > raw.size() - (pos + 24)) break; // truncated frame after crash
         uint32_t got_crc = warp_crc32(raw.data() + pos + 24, psz);
         if (got_crc != crc) break; // corrupt frame after crash
@@ -648,13 +740,13 @@ std::vector<WalFrame> read_wal_frames(
             wf.epoch = fepoch;
             if (magic == kWalMagic) {
                 wf.kind = WalFrameKind::Insert;
-                if (!deserialize_result_from_wal(raw.data() + pos + 24, psz, wf.rows)) break;
+                if (!deserialize_result_from_wal(raw.data() + pos + 24, psz, wf.rows, ver)) break;
             } else if (magic == kWalDeleteMagic) {
                 wf.kind = WalFrameKind::Delete;
                 if (!deserialize_delete_from_wal(raw.data() + pos + 24, psz, wf.delete_rowids)) break;
             } else {
                 wf.kind = WalFrameKind::Update;
-                if (!deserialize_update_from_wal(raw.data() + pos + 24, psz, wf.delete_rowids, wf.rows)) break;
+                if (!deserialize_update_from_wal(raw.data() + pos + 24, psz, wf.delete_rowids, wf.rows, ver)) break;
             }
             frames.push_back(std::move(wf));
         }
@@ -905,13 +997,20 @@ bool schema_matches_segment(const V4Manifest& m, const TableMeta& seg) {
     for (size_t i = 0; i < m.schema.size(); ++i) {
         const auto& sc = m.schema[i];
         const auto& tc = seg.columns[i];
-        if (sc.col_id > 0 && tc.col_id > 0 && sc.col_id != tc.col_id) return false;
-        if (to_lower(sc.name) != to_lower(tc.name)) return false;
+        if (sc.col_id > 0 && tc.col_id > 0) {
+            if (sc.col_id != tc.col_id) return false;
+        } else if (to_lower(sc.name) != to_lower(tc.name)) {
+            return false;
+        }
         WarpType st = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
         WarpType tt = (tc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : tc.dtype;
         if (st != tt) return false;
         if ((sc.dtype == WarpType::DECIMAL64 || sc.dtype == WarpType::DECIMAL128) &&
             (sc.decimal_precision != tc.decimal_precision || sc.decimal_scale != tc.decimal_scale)) {
+            return false;
+        }
+        if (sc.dtype == WarpType::FIXED_VEC &&
+            (sc.vec_elem != tc.vec_elem || sc.vec_dim != tc.vec_dim)) {
             return false;
         }
     }
@@ -924,15 +1023,20 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
     out.num_rows = src.num_rows;
     std::unordered_map<std::string, size_t> src_by_lower;
     std::unordered_map<int64_t, size_t> src_by_col_id;
-    bool src_has_col_ids = false;
+    size_t n_non_rowid = 0;
+    size_t n_with_col_id = 0;
     for (size_t i = 0; i < src.columns.size(); ++i) {
         std::string lo = to_lower(src.columns[i].name);
         src_by_lower[lo] = i;
-        if (lo != "__warp_rowid__" && src.columns[i].col_id > 0) {
-            src_has_col_ids = true;
-            src_by_col_id[src.columns[i].col_id] = i;
+        if (lo != "__warp_rowid__") {
+            ++n_non_rowid;
+            if (src.columns[i].col_id > 0) {
+                ++n_with_col_id;
+                src_by_col_id[src.columns[i].col_id] = i;
+            }
         }
     }
+    const bool src_all_have_col_ids = (n_non_rowid > 0 && n_with_col_id == n_non_rowid);
 
     size_t n = static_cast<size_t>(src.num_rows);
     for (const auto& sc : schema) {
@@ -942,14 +1046,15 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
         dst.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
         dst.decimal_precision = sc.decimal_precision;
         dst.decimal_scale = sc.decimal_scale;
+        dst.vec_dim = sc.vec_dim;
+        dst.vec_elem = sc.vec_elem;
 
         size_t matched_idx = std::numeric_limits<size_t>::max();
-        if (src_has_col_ids && sc.col_id > 0) {
-            // Segment carries immutable col_id: match strictly by col_id so dropped+readded columns
-            // never resurrect old data and arbitrary chains of RENAME COLUMN preserve all history.
+        if (sc.col_id > 0) {
             auto cid_it = src_by_col_id.find(sc.col_id);
             if (cid_it != src_by_col_id.end()) matched_idx = cid_it->second;
-        } else {
+        }
+        if (matched_idx == std::numeric_limits<size_t>::max() && !src_all_have_col_ids) {
             auto it = src_by_lower.find(to_lower(sc.name));
             if (it == src_by_lower.end() && !sc.source_name.empty()) {
                 it = src_by_lower.find(to_lower(sc.source_name));
@@ -959,7 +1064,7 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
 
         if (matched_idx == std::numeric_limits<size_t>::max()) {
             // Added column missing from older segment -> fill with default or NULL
-            size_t item_sz = warp_type_itemsize(dst.dtype);
+            size_t item_sz = col_row_bytes(dst.dtype, dst.vec_elem, dst.vec_dim);
             dst.nullable = sc.default_is_null;
             if (dst.nullable) dst.valid.assign(n, 0);
             dst.data.assign(n * item_sz, 0);
@@ -1010,10 +1115,67 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
         dst.nullable = s.nullable;
         dst.valid = s.valid;
 
-        if (s.dtype == dst.dtype && s.decimal_scale == dst.decimal_scale) {
+        if (s.dtype == dst.dtype && s.decimal_scale == dst.decimal_scale &&
+            (dst.dtype != WarpType::FIXED_VEC || (s.vec_elem == dst.vec_elem && s.vec_dim == dst.vec_dim))) {
             dst.data = s.data;
             dst.blob = s.blob;
             dst.dict_values = s.dict_values;
+        } else if (dst.dtype == WarpType::FIXED_VEC && s.dtype == WarpType::FIXED_VEC) {
+            if (s.vec_dim != dst.vec_dim) {
+                throw std::runtime_error("FIXED_VEC dimension mismatch on column '" + dst.name + "': expected " +
+                                         std::to_string(dst.vec_dim) + ", got " + std::to_string(s.vec_dim));
+            }
+            size_t s_stride = vec_row_bytes(s.vec_elem, s.vec_dim);
+            size_t d_stride = vec_row_bytes(dst.vec_elem, dst.vec_dim);
+            dst.data.assign(n * d_stride, 0);
+            std::vector<float> tmp(static_cast<size_t>(dst.vec_dim));
+            for (size_t i = 0; i < n; ++i) {
+                if (s.nullable && i < s.valid.size() && s.valid[i] == 0) continue;
+                decode_vec_row_to_f32(s.data.data() + i * s_stride, s.vec_elem, dst.vec_dim, tmp.data());
+                if (!encode_f32_to_vec_row(tmp.data(), dst.vec_elem, dst.vec_dim, dst.data.data() + i * d_stride)) {
+                    throw std::runtime_error("Non-finite value in FIXED_VEC conversion on column '" + dst.name + "'");
+                }
+            }
+        } else if (dst.dtype == WarpType::FIXED_VEC && s.dtype == WarpType::LIST && s.children.size() == 1) {
+            size_t d_stride = vec_row_bytes(dst.vec_elem, dst.vec_dim);
+            dst.data.assign(n * d_stride, 0);
+            const auto* offs = reinterpret_cast<const int32_t*>(s.data.data());
+            const auto& ch = s.children[0];
+            std::vector<float> tmp(static_cast<size_t>(dst.vec_dim));
+            for (size_t i = 0; i < n; ++i) {
+                if (s.nullable && i < s.valid.size() && s.valid[i] == 0) continue;
+                int32_t o0 = offs[i], o1 = offs[i + 1];
+                if (o1 - o0 != dst.vec_dim) {
+                    throw std::runtime_error("Vector length mismatch on column '" + dst.name + "': expected " +
+                                             std::to_string(dst.vec_dim) + ", got " + std::to_string(o1 - o0));
+                }
+                for (int32_t d = 0; d < dst.vec_dim; ++d) {
+                    size_t ci = static_cast<size_t>(o0 + d);
+                    if (ch.nullable && ci < ch.valid.size() && ch.valid[ci] == 0) {
+                        throw std::runtime_error("NULL element not allowed inside FIXED_VEC column '" + dst.name + "'");
+                    }
+                    if (ch.dtype == WarpType::FLOAT32) {
+                        std::memcpy(&tmp[static_cast<size_t>(d)], ch.data.data() + ci * 4, 4);
+                    } else if (ch.dtype == WarpType::FLOAT64) {
+                        double dv = 0.0;
+                        std::memcpy(&dv, ch.data.data() + ci * 8, 8);
+                        tmp[static_cast<size_t>(d)] = static_cast<float>(dv);
+                    } else if (ch.dtype == WarpType::INT64) {
+                        int64_t iv = 0;
+                        std::memcpy(&iv, ch.data.data() + ci * 8, 8);
+                        tmp[static_cast<size_t>(d)] = static_cast<float>(iv);
+                    } else if (ch.dtype == WarpType::INT32) {
+                        int32_t iv = 0;
+                        std::memcpy(&iv, ch.data.data() + ci * 4, 4);
+                        tmp[static_cast<size_t>(d)] = static_cast<float>(iv);
+                    } else {
+                        throw std::runtime_error("Unsupported list element type for FIXED_VEC column '" + dst.name + "'");
+                    }
+                }
+                if (!encode_f32_to_vec_row(tmp.data(), dst.vec_elem, dst.vec_dim, dst.data.data() + i * d_stride)) {
+                    throw std::runtime_error("Non-finite value in FIXED_VEC insert on column '" + dst.name + "'");
+                }
+            }
         } else if (s.dtype == WarpType::DICT_STRING && dst.dtype == WarpType::GERMAN_STRING) {
             dst.data.resize(n * sizeof(GermanString));
             const auto* codes = reinterpret_cast<const int32_t*>(s.data.data());
@@ -1032,7 +1194,7 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
             }
         } else {
             // Numeric widening/coercion between compatible types (e.g. INT32->INT64, INT64->FLOAT64, INT64->DECIMAL)
-            size_t item_sz = warp_type_itemsize(dst.dtype);
+            size_t item_sz = col_row_bytes(dst.dtype, dst.vec_elem, dst.vec_dim);
             dst.data.assign(n * item_sz, 0);
             auto read_as_d = [&](size_t i) -> double {
                 switch (s.dtype) {
@@ -1280,10 +1442,12 @@ ResultTable filter_result_rows_by_mask(const ResultTable& src, const std::vector
         dc.dtype = sc.dtype;
         dc.decimal_precision = sc.decimal_precision;
         dc.decimal_scale = sc.decimal_scale;
+        dc.vec_dim = sc.vec_dim;
+        dc.vec_elem = sc.vec_elem;
         dc.nullable = sc.nullable;
         dc.dict_values = sc.dict_values;
         if (sc.nullable) dc.valid.reserve(keep_cnt);
-        size_t isz = warp_type_itemsize(sc.dtype);
+        size_t isz = col_row_bytes(sc.dtype, sc.vec_elem, sc.vec_dim);
         dc.data.reserve(keep_cnt * isz);
         for (size_t i = 0; i < n && i < keep_mask.size(); ++i) {
             if (!keep_mask[i]) continue;
@@ -1542,6 +1706,8 @@ ResultTable read_segment_as_result_impl(
         rc.dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
         rc.decimal_precision = cm.decimal_precision;
         rc.decimal_scale = cm.decimal_scale;
+        rc.vec_dim = cm.vec_dim;
+        rc.vec_elem = cm.vec_elem;
         rc.nullable = cm.has_nulls;
 
         std::vector<uint8_t> raw_valid;
@@ -1558,7 +1724,7 @@ ResultTable read_segment_as_result_impl(
             }
         }
 
-        size_t item_sz = warp_type_itemsize(rc.dtype);
+        size_t item_sz = col_row_bytes(rc.dtype, rc.vec_elem, rc.vec_dim);
         rc.data.assign(static_cast<size_t>(out_n) * item_sz, 0);
 
         if (cm.phys_encoding == PhysEncoding::CONSTANT) {
@@ -1827,6 +1993,13 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
         std::string seg_dir = dir_path + "/" + m.segments[0].rel_dir;
         auto seg_tm = open_table_meta(seg_dir, name_override.empty() ? m.name : name_override);
         if (schema_matches_segment(m, *seg_tm)) {
+            // Remap column names/indexes in memory when matched by col_id after RENAME COLUMN
+            seg_tm->col_index_by_lower.clear();
+            for (size_t i = 0; i < m.schema.size(); ++i) {
+                seg_tm->columns[i].name = m.schema[i].name;
+                seg_tm->columns[i].col_id = m.schema[i].col_id;
+                seg_tm->col_index_by_lower[to_lower(seg_tm->columns[i].name)] = static_cast<int32_t>(i);
+            }
             seg_tm->format_version = 4;
             seg_tm->v4_root_dir = dir_path;
             seg_tm->epoch = m.epoch;
@@ -1950,6 +2123,8 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
         cm.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
         cm.decimal_precision = sc.decimal_precision;
         cm.decimal_scale = sc.decimal_scale;
+        cm.vec_dim = sc.vec_dim;
+        cm.vec_elem = sc.vec_elem;
         cm.has_nulls = sc.not_null ? false : ((stats_known && tm->num_rows > 0) ? (col_any_null[i] != 0) : true);
         cm.phys_encoding = PhysEncoding::RAW;
         tm->col_index_by_lower[to_lower(cm.name)] = cm.index;
@@ -1962,7 +2137,8 @@ ResultTable v4_read_live_table(
     const std::string& dir_path,
     bool include_rowid,
     uint64_t* out_epoch,
-    const std::vector<std::string>* projected_cols) {
+    const std::vector<std::string>* projected_cols,
+    uint64_t* out_wal_frames) {
     DirFileLock lk(dir_path, /*shared=*/true);
     V4Manifest m = parse_manifest_file(dir_path);
     if (out_epoch) *out_epoch = m.epoch;
@@ -2008,6 +2184,8 @@ ResultTable v4_read_live_table(
             rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
             rc.decimal_precision = sc.decimal_precision;
             rc.decimal_scale = sc.decimal_scale;
+            rc.vec_dim = sc.vec_dim;
+            rc.vec_elem = sc.vec_elem;
             rc.nullable = false;
             merged.columns.push_back(std::move(rc));
         }
@@ -2021,6 +2199,7 @@ ResultTable v4_read_live_table(
     init_empty();
 
     auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    if (out_wal_frames) *out_wal_frames = static_cast<uint64_t>(wal_frames.size());
     WalReplayState wal_st = replay_wal_frames(wal_frames);
 
     for (size_t si = 0; si < m.segments.size(); ++si) {
@@ -2111,6 +2290,8 @@ std::shared_ptr<TableMeta> v4_create_table_from_result(
             sc.dtype = (c.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : c.dtype;
             sc.decimal_precision = c.decimal_precision;
             sc.decimal_scale = c.decimal_scale;
+            sc.vec_dim = c.vec_dim;
+            sc.vec_elem = c.vec_elem;
             sc.not_null = false;
             stamped.columns[ci].col_id = sc.col_id;
             m.schema.push_back(std::move(sc));
@@ -2157,6 +2338,8 @@ void v4_ensure_upgraded(const std::string& dir_path) {
         sc.dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
         sc.decimal_precision = cm.decimal_precision;
         sc.decimal_scale = cm.decimal_scale;
+        sc.vec_dim = cm.vec_dim;
+        sc.vec_elem = cm.vec_elem;
         if (ci < rt.columns.size()) rt.columns[ci].col_id = sc.col_id;
         m.schema.push_back(std::move(sc));
     }
@@ -2180,15 +2363,16 @@ std::shared_ptr<TableMeta> v4_append_rows(
     const std::string& dir_path,
     const ResultTable& batch,
     bool allow_wal) {
-    reject_nested_v4_result(batch, "INSERT");
     v4_ensure_upgraded(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
         V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "INSERT");
         if (batch.num_rows <= 0) return open_v4_table_meta(dir_path);
 
-        // Enforce NOT NULL constraints from manifest schema
+        // Enforce NOT NULL constraints from manifest schema (coercing LIST<FLOAT32> -> FIXED_VEC cleanly)
         auto aligned = align_result_to_schema(batch, m.schema, false);
+        reject_nested_v4_result(aligned, "INSERT");
         for (size_t ci = 0; ci < m.schema.size(); ++ci) {
             if (m.schema[ci].not_null && aligned.columns[ci].nullable) {
                 for (uint8_t v : aligned.columns[ci].valid) {
@@ -2199,11 +2383,16 @@ std::shared_ptr<TableMeta> v4_append_rows(
             }
         }
 
-        auto existing_wal = read_wal_frames(dir_path, m.epoch);
+        uint64_t wal_file_bytes = 0;
+        auto existing_wal = read_wal_frames(dir_path, m.epoch, nullptr, &wal_file_bytes);
         WalReplayState wal_st = replay_wal_frames(existing_wal);
         int64_t wal_ops = wal_st.total_wal_inserted + wal_st.total_wal_delete_ops;
+        uint64_t est_batch_bytes = 0;
+        for (const auto& c : aligned.columns) est_batch_bytes += c.data.size() + c.valid.size() + c.blob.size() + 64ULL;
 
-        if (allow_wal && batch.num_rows < kWalAutoFlushRows && wal_ops + batch.num_rows < kWalAutoFlushRows) {
+        if (allow_wal && batch.num_rows < kWalAutoFlushRows &&
+            wal_ops + batch.num_rows < kWalAutoFlushRows &&
+            wal_file_bytes + est_batch_bytes < kWalAutoFlushBytes) {
             append_wal_frame_durable(dir_path, m.epoch, aligned);
         } else {
             (void)commit_wal_state_unlocked(dir_path, m, existing_wal, wal_st, &aligned);
@@ -2305,7 +2494,6 @@ int64_t v4_update_rowids(
     uint64_t expected_epoch,
     bool allow_wal,
     uint64_t expected_wal_frames) {
-    reject_nested_v4_result(replacement_rows, "UPDATE");
     v4_ensure_upgraded(dir_path);
     int64_t updated = 0;
     {
@@ -2340,6 +2528,7 @@ int64_t v4_update_rowids(
                             : replacement_rows;
                     if (live_repl.num_rows > 0) {
                         aligned_repl = align_result_to_schema(live_repl, m.schema, false);
+                        reject_nested_v4_result(aligned_repl, "UPDATE");
                         for (size_t ci = 0; ci < m.schema.size(); ++ci) {
                             if (m.schema[ci].not_null && aligned_repl.columns[ci].nullable) {
                                 for (uint8_t v : aligned_repl.columns[ci].valid) {
@@ -2365,9 +2554,17 @@ int64_t v4_update_rowids(
                         }
                     }
                 }
+                uint64_t est_repl_bytes = static_cast<uint64_t>(live_rids.size()) * 8ULL;
+                for (const auto& c : aligned_repl.columns) est_repl_bytes += c.data.size() + c.valid.size() + c.blob.size() + 64ULL;
+                uint64_t wal_file_bytes = 0;
+                struct stat wst{};
+                if (::stat((dir_path + "/wal.bin").c_str(), &wst) == 0 && wst.st_size > 0) {
+                    wal_file_bytes = static_cast<uint64_t>(wst.st_size);
+                }
                 bool smaller_than_bitmap = touched_segs.empty() || (updated * 64 <= touched_seg_rows);
                 if (allow_wal && smaller_than_bitmap && new_ops < kWalAutoFlushRows &&
-                    wal_ops + new_ops < kWalAutoFlushRows) {
+                    wal_ops + new_ops < kWalAutoFlushRows &&
+                    wal_file_bytes + est_repl_bytes < kWalAutoFlushBytes) {
                     // Single atomic compound WLU1 frame + single fdatasync()!
                     append_wal_update_frame_durable(dir_path, m.epoch, live_rids, aligned_repl);
                 } else {
@@ -2393,6 +2590,115 @@ int64_t v4_update_rowids(
     }
     if (out_tm) *out_tm = open_v4_table_meta(dir_path);
     return updated;
+}
+
+int64_t v4_apply_delta_atomic(
+    const std::string& dir_path,
+    const std::vector<int64_t>& delete_rowids,
+    const ResultTable& insert_rows,
+    std::shared_ptr<TableMeta>* out_tm,
+    uint64_t expected_epoch,
+    bool allow_wal,
+    uint64_t expected_wal_frames) {
+    v4_ensure_upgraded(dir_path);
+    int64_t affected = 0;
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "UPSERT");
+        if (expected_epoch != 0 && m.epoch != expected_epoch) {
+            throw std::runtime_error(
+                "Concurrent modification conflict on table '" + m.name + "': expected epoch " +
+                std::to_string(expected_epoch) + ", found " + std::to_string(m.epoch));
+        }
+        uint64_t wal_file_bytes = 0;
+        auto existing_wal = read_wal_frames(dir_path, m.epoch, nullptr, &wal_file_bytes);
+        if (expected_wal_frames != UINT64_MAX &&
+            static_cast<uint64_t>(existing_wal.size()) != expected_wal_frames) {
+            throw std::runtime_error(
+                "Concurrent modification conflict on table '" + m.name + "': expected WAL frame count " +
+                std::to_string(expected_wal_frames) + ", found " + std::to_string(existing_wal.size()));
+        }
+        if (delete_rowids.empty() && insert_rows.num_rows <= 0) {
+            if (out_tm) *out_tm = open_v4_table_meta(dir_path);
+            return 0;
+        }
+        WalReplayState wal_st = replay_wal_frames(existing_wal);
+        std::vector<int64_t> live_rids;
+        std::vector<uint8_t> live_mask;
+        if (!delete_rowids.empty()) {
+            filter_live_rowids_unlocked(dir_path, m, wal_st, delete_rowids, live_rids, live_mask);
+        }
+        ResultTable aligned_ins;
+        if (insert_rows.num_rows > 0) {
+            aligned_ins = align_result_to_schema(insert_rows, m.schema, false);
+            reject_nested_v4_result(aligned_ins, "UPSERT");
+            for (size_t ci = 0; ci < m.schema.size(); ++ci) {
+                if (m.schema[ci].not_null && aligned_ins.columns[ci].nullable) {
+                    for (uint8_t v : aligned_ins.columns[ci].valid) {
+                        if (v == 0) {
+                            throw std::runtime_error("NOT NULL constraint failed on column '" + m.schema[ci].name + "'");
+                        }
+                    }
+                }
+            }
+        }
+        affected = aligned_ins.num_rows;
+        if (live_rids.empty() && aligned_ins.num_rows <= 0) {
+            if (out_tm) *out_tm = open_v4_table_meta(dir_path);
+            return 0;
+        }
+
+        int64_t wal_ops = wal_st.total_wal_inserted + wal_st.total_wal_delete_ops;
+        int64_t new_ops = static_cast<int64_t>(live_rids.size()) + aligned_ins.num_rows;
+        uint64_t est_bytes = static_cast<uint64_t>(live_rids.size()) * 8ULL;
+        for (const auto& c : aligned_ins.columns) est_bytes += c.data.size() + c.valid.size() + c.blob.size() + 64ULL;
+
+        int64_t touched_seg_rows = 0;
+        std::unordered_set<int32_t> touched_segs;
+        for (int64_t rid : live_rids) {
+            if (((static_cast<uint64_t>(rid) >> 62) & 1ULL) == 0ULL) {
+                int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                if (touched_segs.insert(sid).second) {
+                    for (const auto& sr : m.segments) {
+                        if (sr.seg_id == sid) { touched_seg_rows += sr.num_rows; break; }
+                    }
+                }
+            }
+        }
+        bool smaller_than_bitmap = touched_segs.empty() ||
+                                   (static_cast<int64_t>(live_rids.size()) * 64 <= touched_seg_rows);
+        if (allow_wal && smaller_than_bitmap && new_ops < kWalAutoFlushRows &&
+            wal_ops + new_ops < kWalAutoFlushRows &&
+            wal_file_bytes + est_bytes < kWalAutoFlushBytes) {
+            if (live_rids.empty()) {
+                append_wal_frame_durable(dir_path, m.epoch, aligned_ins);
+            } else if (aligned_ins.num_rows <= 0) {
+                append_wal_delete_frame_durable(dir_path, m.epoch, live_rids);
+            } else {
+                append_wal_update_frame_durable(dir_path, m.epoch, live_rids, aligned_ins);
+            }
+        } else {
+            for (int64_t rid : live_rids) {
+                bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
+                if (is_wal) {
+                    int64_t widx = rid & kRowidLocalMask;
+                    if (widx >= 0 && static_cast<size_t>(widx) < wal_st.wal_row_deleted.size()) {
+                        wal_st.wal_row_deleted[static_cast<size_t>(widx)] = 1;
+                    }
+                } else {
+                    int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                    int64_t lr = rid & kRowidLocalMask;
+                    wal_st.seg_deletes[sid].insert(lr);
+                }
+            }
+            (void)commit_wal_state_unlocked(
+                dir_path, m, existing_wal, wal_st,
+                aligned_ins.num_rows > 0 ? &aligned_ins : nullptr);
+        }
+    }
+    if (out_tm) *out_tm = open_v4_table_meta(dir_path);
+    return affected;
 }
 
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col) {
@@ -2432,7 +2738,10 @@ std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, cons
     return open_v4_table_meta(dir_path);
 }
 
-std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name) {
+std::shared_ptr<TableMeta> v4_alter_drop_column(
+    const std::string& dir_path,
+    const std::string& col_name,
+    bool preserve_files) {
     v4_ensure_upgraded(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
@@ -2443,9 +2752,20 @@ std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, con
         auto it = std::find_if(m.schema.begin(), m.schema.end(), [&](const V4ColSchema& c) { return to_lower(c.name) == lo; });
         if (it == m.schema.end()) throw std::runtime_error("Column '" + col_name + "' not found");
         if (m.schema.size() <= 1) throw std::runtime_error("Cannot drop the last column of table '" + m.name + "'");
+        int64_t dropped_cid = it->col_id;
         std::vector<std::string> dropped_idx_files;
         for (auto ix = m.indexes.begin(); ix != m.indexes.end(); ) {
-            if (to_lower(ix->col_name) == lo) {
+            bool matches = false;
+            if (!ix->col_ids.empty() && dropped_cid > 0) {
+                for (int64_t cid : ix->col_ids) { if (cid == dropped_cid) { matches = true; break; } }
+            } else if (dropped_cid > 0 && ix->col_id > 0) {
+                matches = (ix->col_id == dropped_cid);
+            } else if (!ix->col_names.empty()) {
+                for (const auto& cn : ix->col_names) { if (to_lower(cn) == lo) { matches = true; break; } }
+            } else {
+                matches = (to_lower(ix->col_name) == lo);
+            }
+            if (matches) {
                 if (!ix->file_name.empty()) {
                     dropped_idx_files.push_back(ix->file_name[0] == '/' ? ix->file_name : (dir_path + "/" + ix->file_name));
                 }
@@ -2457,15 +2777,25 @@ std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, con
         m.schema.erase(it);
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
-        for (const auto& f : dropped_idx_files) std::remove(f.c_str());
+        if (!preserve_files) {
+            for (const auto& f : dropped_idx_files) std::remove(f.c_str());
+        }
     }
     return open_v4_table_meta(dir_path);
 }
 
-void v4_persist_indexes(const std::string& dir_path, const std::vector<TableIndexMeta>& indexes) {
+void v4_persist_indexes(
+    const std::string& dir_path,
+    const std::vector<TableIndexMeta>& indexes,
+    uint64_t expected_epoch) {
     v4_ensure_upgraded(dir_path);
     DirFileLock lk(dir_path, /*shared=*/false);
     V4Manifest m = parse_manifest_file(dir_path);
+    if (expected_epoch != 0 && m.epoch != expected_epoch) {
+        throw std::runtime_error(
+            "Concurrent modification conflict while persisting indexes on table '" + m.name +
+            "': expected epoch " + std::to_string(expected_epoch) + ", found " + std::to_string(m.epoch));
+    }
     m.indexes = indexes;
     atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
 }
@@ -2489,6 +2819,22 @@ std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, c
         if (!target) throw std::runtime_error("Column '" + old_name + "' not found");
         if (target->source_name.empty()) target->source_name = target->name;
         target->name = new_name;
+        for (auto& ix : m.indexes) {
+            if ((target->col_id > 0 && ix.col_id > 0 && ix.col_id == target->col_id) ||
+                to_lower(ix.col_name) == lo_old) {
+                ix.col_name = new_name;
+                if (ix.col_id <= 0 && target->col_id > 0) ix.col_id = target->col_id;
+            }
+            for (size_t fi = 0; fi < ix.col_names.size(); ++fi) {
+                bool cid_match = (fi < ix.col_ids.size() && target->col_id > 0 && ix.col_ids[fi] == target->col_id);
+                if (cid_match || to_lower(ix.col_names[fi]) == lo_old) {
+                    ix.col_names[fi] = new_name;
+                    if (fi < ix.col_ids.size() && ix.col_ids[fi] <= 0 && target->col_id > 0) {
+                        ix.col_ids[fi] = target->col_id;
+                    }
+                }
+            }
+        }
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
     }
@@ -2562,12 +2908,20 @@ std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path, bool preserv
         V4Manifest m = parse_manifest_file(dir_path);
         reject_nested_v4_schema(m.schema, "TRUNCATE");
         auto old_segs = m.segments;
+        std::vector<std::string> old_idx_files;
+        for (const auto& ix : m.indexes) {
+            if (!ix.file_name.empty()) {
+                old_idx_files.push_back(ix.file_name[0] == '/' ? ix.file_name : (dir_path + "/" + ix.file_name));
+            }
+        }
         m.segments.clear();
+        m.indexes.clear();
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
         truncate_wal_durable(dir_path);
         if (!preserve_segments) {
             std::error_code ec;
+            for (const auto& f : old_idx_files) std::remove(f.c_str());
             for (const auto& s : old_segs) {
                 std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
             }
@@ -2592,6 +2946,8 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
             rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
             rc.decimal_precision = sc.decimal_precision;
             rc.decimal_scale = sc.decimal_scale;
+            rc.vec_dim = sc.vec_dim;
+            rc.vec_elem = sc.vec_elem;
             live.columns.push_back(std::move(rc));
         }
         auto wal_frames = read_wal_frames(dir_path, m.epoch);
@@ -2618,6 +2974,9 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
             }
             if (key_ci < 0) throw std::runtime_error("VACUUM ORDER BY column '" + order_by_col + "' not found");
             const auto& kc = live.columns[static_cast<size_t>(key_ci)];
+            if (kc.dtype == WarpType::FIXED_VEC) {
+                throw std::runtime_error("VACUUM ORDER BY does not support FIXED_VEC column '" + order_by_col + "'");
+            }
             size_t n = static_cast<size_t>(live.num_rows);
             std::vector<size_t> perm(n);
             std::iota(perm.begin(), perm.end(), 0);
@@ -2725,12 +3084,14 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                 dc.dtype = sc.dtype;
                 dc.decimal_precision = sc.decimal_precision;
                 dc.decimal_scale = sc.decimal_scale;
+                dc.vec_dim = sc.vec_dim;
+                dc.vec_elem = sc.vec_elem;
                 dc.nullable = sc.nullable;
                 if (sc.nullable) {
                     dc.valid.resize(n);
                     for (size_t i = 0; i < n; ++i) dc.valid[i] = sc.valid[perm[i]];
                 }
-                size_t item_sz = warp_type_itemsize(sc.dtype);
+                size_t item_sz = col_row_bytes(sc.dtype, sc.vec_elem, sc.vec_dim);
                 dc.data.resize(n * item_sz);
                 if (is_gs_backed(sc.dtype)) {
                     const auto* sgs = reinterpret_cast<const GermanString*>(sc.data.data());
@@ -3247,6 +3608,9 @@ bool v4_find_rowids_by_key(
         target_schemas.push_back(*found);
     }
 
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    if (out_wal_frames) *out_wal_frames = static_cast<uint64_t>(wal_frames.size());
+
     if (probe_keys.num_rows <= 0) return true;
 
     // Build probe hash sets
@@ -3331,8 +3695,6 @@ bool v4_find_rowids_by_key(
         if (str_set.empty()) return true;
     }
 
-    auto wal_frames = read_wal_frames(dir_path, m.epoch);
-    if (out_wal_frames) *out_wal_frames = static_cast<uint64_t>(wal_frames.size());
     WalReplayState wal_st = replay_wal_frames(wal_frames);
 
     // 1. Scan active segments directly via zero-copy mmap
@@ -3622,6 +3984,449 @@ bool v4_find_rowids_by_key(
     }
 
     return true;
+}
+
+bool v4_match_rowids_by_key_and_fetch(
+    const std::string& dir_path,
+    const std::vector<std::string>& key_col_names,
+    const ResultTable& probe_keys,
+    std::vector<std::pair<int64_t, size_t>>& out_matches,
+    bool fetch_matched_rows,
+    ResultTable* out_matched_rows,
+    uint64_t* out_epoch,
+    uint64_t* out_wal_frames) {
+    out_matches.clear();
+    if (out_matched_rows) *out_matched_rows = ResultTable{};
+    if (out_wal_frames) *out_wal_frames = UINT64_MAX;
+    if (key_col_names.empty() || probe_keys.columns.size() != key_col_names.size()) return false;
+    if (!is_v4_table_dir(dir_path)) return false;
+
+    DirFileLock lk(dir_path, /*shared=*/true);
+    V4Manifest m = parse_manifest_file(dir_path);
+    if (out_epoch) *out_epoch = m.epoch;
+
+    size_t k_cnt = key_col_names.size();
+    std::vector<V4ColSchema> target_schemas;
+    target_schemas.reserve(k_cnt);
+    for (size_t k = 0; k < k_cnt; ++k) {
+        std::string lo = to_lower(key_col_names[k]);
+        const V4ColSchema* found = nullptr;
+        for (const auto& sc : m.schema) {
+            if (to_lower(sc.name) == lo) { found = &sc; break; }
+        }
+        if (!found) return false;
+        if (!key_types_compatible(found->dtype, probe_keys.columns[k].dtype)) return false;
+        target_schemas.push_back(*found);
+    }
+
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    if (out_wal_frames) *out_wal_frames = static_cast<uint64_t>(wal_frames.size());
+    if (probe_keys.num_rows <= 0) return true;
+
+    bool single_int = (k_cnt == 1 && is_fast_key_int_type(target_schemas[0].dtype));
+    bool single_str = (k_cnt == 1 && is_fast_key_str_type(target_schemas[0].dtype));
+    bool single_uuid = (k_cnt == 1 && target_schemas[0].dtype == WarpType::UUID);
+
+    std::unordered_map<int64_t, size_t> i64_map;
+    std::unordered_map<std::string, size_t, StrViewHash, StrViewEq> str_map;
+    size_t pn = static_cast<size_t>(probe_keys.num_rows);
+
+    if (single_int) {
+        i64_map.reserve(pn);
+        for (size_t r = 0; r < pn; ++r) {
+            int64_t v = 0;
+            if (read_result_col_i64(probe_keys.columns[0], r, target_schemas[0].dtype, v)) {
+                i64_map.emplace(v, r);
+            }
+        }
+        if (i64_map.empty()) return true;
+    } else if (single_uuid) {
+        str_map.reserve(pn);
+        for (size_t r = 0; r < pn; ++r) {
+            WarpUuid u{};
+            if (read_result_col_uuid(probe_keys.columns[0], r, u)) {
+                str_map.emplace(std::string(reinterpret_cast<const char*>(u.b), 16), r);
+            }
+        }
+        if (str_map.empty()) return true;
+    } else if (single_str) {
+        str_map.reserve(pn);
+        char tmp[12];
+        for (size_t r = 0; r < pn; ++r) {
+            std::string_view sv;
+            if (read_result_col_str(probe_keys.columns[0], r, tmp, sv)) {
+                str_map.emplace(std::string(sv), r);
+            }
+        }
+        if (str_map.empty()) return true;
+    } else {
+        str_map.reserve(pn);
+        std::string key_buf;
+        char tmp[12];
+        for (size_t r = 0; r < pn; ++r) {
+            key_buf.clear();
+            bool any_null = false;
+            for (size_t k = 0; k < k_cnt; ++k) {
+                if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                    int64_t v = 0;
+                    if (!read_result_col_i64(probe_keys.columns[k], r, target_schemas[k].dtype, v)) { any_null = true; break; }
+                    append_composite_i64(key_buf, v);
+                } else if (target_schemas[k].dtype == WarpType::UUID) {
+                    WarpUuid u{};
+                    if (!read_result_col_uuid(probe_keys.columns[k], r, u)) { any_null = true; break; }
+                    append_composite_uuid(key_buf, u);
+                } else {
+                    std::string_view sv;
+                    if (!read_result_col_str(probe_keys.columns[k], r, tmp, sv)) { any_null = true; break; }
+                    append_composite_str(key_buf, sv);
+                }
+            }
+            if (!any_null) str_map.emplace(key_buf, r);
+        }
+        if (str_map.empty()) return true;
+    }
+
+    WalReplayState wal_st = replay_wal_frames(wal_frames);
+
+    struct MatchedRowLoc {
+        bool is_wal = false;
+        size_t seg_idx = 0;
+        size_t wal_frame_idx = 0;
+        int64_t local_row = 0;
+    };
+    std::vector<MatchedRowLoc> locs;
+    std::vector<std::shared_ptr<TableMeta>> seg_tms(m.segments.size());
+
+    // 1. Scan active segments directly via zero-copy mmap
+    for (size_t si = 0; si < m.segments.size(); ++si) {
+        const auto& sref = m.segments[si];
+        if (sref.num_rows <= sref.deleted_count) continue;
+        std::string seg_dir = dir_path + "/" + sref.rel_dir;
+        auto seg_tm = open_table_meta(seg_dir, m.name);
+        seg_tms[si] = seg_tm;
+
+        bool seg_has_col_ids = false;
+        for (const auto& cm : seg_tm->columns) {
+            if (cm.col_id > 0) { seg_has_col_ids = true; break; }
+        }
+        std::vector<MappedSegKeyCol> seg_cols(k_cnt);
+        for (size_t k = 0; k < k_cnt; ++k) {
+            const auto& sc = target_schemas[k];
+            const ColumnMeta* found_cm = nullptr;
+            if (sc.col_id > 0 && seg_has_col_ids) {
+                for (const auto& cm : seg_tm->columns) {
+                    if (cm.col_id == sc.col_id) { found_cm = &cm; break; }
+                }
+            } else {
+                int32_t ci = seg_tm->find_col(sc.name);
+                if (ci < 0 && !sc.source_name.empty()) ci = seg_tm->find_col(sc.source_name);
+                if (ci >= 0) found_cm = &seg_tm->columns[static_cast<size_t>(ci)];
+            }
+            if (!found_cm || !key_types_compatible(sc.dtype, found_cm->dtype)) {
+                out_matches.clear();
+                return false;
+            }
+            if (!seg_cols[k].init(*seg_tm, *found_cm)) {
+                out_matches.clear();
+                return false;
+            }
+        }
+
+        ScopedMmap tomb_map;
+        const uint64_t* tomb_words = nullptr;
+        size_t tomb_nwords = 0;
+        if (!sref.tombstone_file.empty()) {
+            tomb_map = ScopedMmap(seg_dir + "/" + sref.tombstone_file);
+            if (tomb_map.ok && tomb_map.ptr && tomb_map.size >= 8) {
+                tomb_words = reinterpret_cast<const uint64_t*>(tomb_map.ptr);
+                tomb_nwords = tomb_map.size / 8;
+            }
+        }
+        auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+        const std::unordered_set<int64_t>* extra_del =
+            (wdit != wal_st.seg_deletes.end() && !wdit->second.empty()) ? &wdit->second : nullptr;
+        auto is_dead = [&](int64_t r) -> bool {
+            if (tomb_words) {
+                size_t wi = static_cast<size_t>(r) >> 6;
+                if (wi < tomb_nwords && ((tomb_words[wi] >> (static_cast<uint32_t>(r) & 63u)) & 1ULL) != 0ULL) return true;
+            }
+            if (extra_del && extra_del->contains(r)) return true;
+            return false;
+        };
+
+        int64_t hi_bits = static_cast<int64_t>(sref.seg_id) << 36;
+        std::string key_buf;
+        char tmp[12];
+        for (int64_t r = 0; r < sref.num_rows; ++r) {
+            size_t probe_idx = std::numeric_limits<size_t>::max();
+            if (single_int) {
+                if (!seg_cols[0].is_null(r)) {
+                    auto it = i64_map.find(seg_cols[0].read_i64(r));
+                    if (it != i64_map.end()) probe_idx = it->second;
+                }
+            } else if (single_uuid) {
+                if (!seg_cols[0].is_null(r)) {
+                    std::string_view sv(reinterpret_cast<const char*>(seg_cols[0].data_map.ptr + static_cast<size_t>(r) * 16), 16);
+                    auto it = str_map.find(sv);
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            } else if (single_str) {
+                if (!seg_cols[0].is_null(r)) {
+                    auto it = str_map.find(seg_cols[0].read_str(r, tmp));
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            } else {
+                key_buf.clear();
+                bool any_null = false;
+                for (size_t k = 0; k < k_cnt; ++k) {
+                    if (seg_cols[k].is_null(r)) { any_null = true; break; }
+                    if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                        append_composite_i64(key_buf, seg_cols[k].read_i64(r));
+                    } else if (target_schemas[k].dtype == WarpType::UUID) {
+                        WarpUuid u{};
+                        std::memcpy(&u, seg_cols[k].data_map.ptr + static_cast<size_t>(r) * 16, 16);
+                        append_composite_uuid(key_buf, u);
+                    } else {
+                        append_composite_str(key_buf, seg_cols[k].read_str(r, tmp));
+                    }
+                }
+                if (!any_null) {
+                    auto it = str_map.find(std::string_view(key_buf));
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            }
+            if (probe_idx != std::numeric_limits<size_t>::max() && !is_dead(r)) {
+                out_matches.emplace_back(hi_bits | r, probe_idx);
+                if (fetch_matched_rows) locs.push_back({false, si, 0, r});
+            }
+        }
+    }
+
+    // 2. Scan live WAL frames
+    std::string key_buf;
+    char tmp[12];
+    for (const auto& entry : wal_st.insert_frame_offsets) {
+        const auto& fr = wal_frames[entry.first].rows;
+        int64_t start_wrow = entry.second;
+        if (fr.num_rows <= 0) continue;
+
+        std::vector<const ResultColumn*> wal_cols(k_cnt, nullptr);
+        for (size_t k = 0; k < k_cnt; ++k) {
+            std::string lo = to_lower(target_schemas[k].name);
+            for (const auto& wc : fr.columns) {
+                if ((target_schemas[k].col_id > 0 && wc.col_id > 0 && wc.col_id == target_schemas[k].col_id) ||
+                    to_lower(wc.name) == lo) {
+                    wal_cols[k] = &wc;
+                    break;
+                }
+            }
+            if (!wal_cols[k] || !key_types_compatible(target_schemas[k].dtype, wal_cols[k]->dtype)) {
+                out_matches.clear();
+                return false;
+            }
+        }
+
+        for (int64_t r = 0; r < fr.num_rows; ++r) {
+            int64_t widx = start_wrow + r;
+            if (static_cast<size_t>(widx) < wal_st.wal_row_deleted.size() &&
+                wal_st.wal_row_deleted[static_cast<size_t>(widx)] != 0) {
+                continue;
+            }
+            size_t probe_idx = std::numeric_limits<size_t>::max();
+            if (single_int) {
+                int64_t v = 0;
+                if (read_result_col_i64(*wal_cols[0], static_cast<size_t>(r), target_schemas[0].dtype, v)) {
+                    auto it = i64_map.find(v);
+                    if (it != i64_map.end()) probe_idx = it->second;
+                }
+            } else if (single_uuid) {
+                WarpUuid u{};
+                if (read_result_col_uuid(*wal_cols[0], static_cast<size_t>(r), u)) {
+                    auto it = str_map.find(std::string_view(reinterpret_cast<const char*>(u.b), 16));
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            } else if (single_str) {
+                std::string_view sv;
+                if (read_result_col_str(*wal_cols[0], static_cast<size_t>(r), tmp, sv)) {
+                    auto it = str_map.find(sv);
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            } else {
+                key_buf.clear();
+                bool any_null = false;
+                for (size_t k = 0; k < k_cnt; ++k) {
+                    if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                        int64_t v = 0;
+                        if (!read_result_col_i64(*wal_cols[k], static_cast<size_t>(r), target_schemas[k].dtype, v)) { any_null = true; break; }
+                        append_composite_i64(key_buf, v);
+                    } else if (target_schemas[k].dtype == WarpType::UUID) {
+                        WarpUuid u{};
+                        if (!read_result_col_uuid(*wal_cols[k], static_cast<size_t>(r), u)) { any_null = true; break; }
+                        append_composite_uuid(key_buf, u);
+                    } else {
+                        std::string_view sv;
+                        if (!read_result_col_str(*wal_cols[k], static_cast<size_t>(r), tmp, sv)) { any_null = true; break; }
+                        append_composite_str(key_buf, sv);
+                    }
+                }
+                if (!any_null) {
+                    auto it = str_map.find(std::string_view(key_buf));
+                    if (it != str_map.end()) probe_idx = it->second;
+                }
+            }
+            if (probe_idx != std::numeric_limits<size_t>::max()) {
+                out_matches.emplace_back(kRowidWalBit | widx, probe_idx);
+                if (fetch_matched_rows) locs.push_back({true, 0, entry.first, r});
+            }
+        }
+    }
+
+    // 3. Minimal TOCTOU-free fetch of ONLY matched rows under the same shared DirFileLock
+    if (fetch_matched_rows && out_matched_rows != nullptr && !locs.empty()) {
+        ResultTable fetched;
+        for (const auto& sc : m.schema) {
+            ResultColumn rc;
+            rc.name = sc.name;
+            rc.col_id = sc.col_id;
+            rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+            rc.decimal_precision = sc.decimal_precision;
+            rc.decimal_scale = sc.decimal_scale;
+            rc.vec_dim = sc.vec_dim;
+            rc.vec_elem = sc.vec_elem;
+            fetched.columns.push_back(std::move(rc));
+        }
+        for (const auto& loc : locs) {
+            if (!loc.is_wal) {
+                const auto& seg_tm = *seg_tms[loc.seg_idx];
+                ResultTable one;
+                one.num_rows = 1;
+                one.columns.reserve(seg_tm.columns.size());
+                for (const auto& cm : seg_tm.columns) {
+                    ResultColumn rc;
+                    if (!slice_disk_column(seg_tm, cm, loc.local_row, 1, cm.name, rc)) {
+                        out_matches.clear();
+                        *out_matched_rows = ResultTable{};
+                        return false;
+                    }
+                    one.columns.push_back(std::move(rc));
+                }
+                append_result_into(fetched, align_result_to_schema(one, m.schema, false));
+            } else {
+                const auto& fr = wal_frames[loc.wal_frame_idx].rows;
+                std::vector<uint8_t> km(static_cast<size_t>(fr.num_rows), 0);
+                km[static_cast<size_t>(loc.local_row)] = 1;
+                ResultTable one = filter_result_rows_by_mask(fr, km);
+                append_result_into(fetched, align_result_to_schema(one, m.schema, false));
+            }
+        }
+        *out_matched_rows = std::move(fetched);
+    }
+
+    return true;
+}
+
+V4IndexLiveSnapshot v4_read_index_live_snapshot(
+    const std::string& dir_path,
+    const TableIndexMeta& ix,
+    const std::vector<std::string>& projected_cols) {
+    V4IndexLiveSnapshot snap;
+    DirFileLock lk(dir_path, /*shared=*/true);
+    V4Manifest m = parse_manifest_file(dir_path);
+    snap.epoch = m.epoch;
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    snap.wal_frames = static_cast<uint64_t>(wal_frames.size());
+    WalReplayState wal_st = replay_wal_frames(wal_frames);
+
+    std::unordered_map<int32_t, size_t> indexed_seg_pos;
+    for (size_t i = 0; i < ix.indexed_segs.size(); ++i) {
+        indexed_seg_pos[ix.indexed_segs[i].seg_id] = i;
+    }
+    snap.seg_effective_tombstones.resize(ix.indexed_segs.size());
+
+    std::vector<V4ColSchema> active_schema = m.schema;
+    SegmentColFilter col_filter;
+    bool use_filter = false;
+    if (!projected_cols.empty()) {
+        std::unordered_set<std::string> wanted;
+        for (const auto& cn : projected_cols) wanted.insert(to_lower(cn));
+        std::vector<V4ColSchema> filtered;
+        for (const auto& sc : m.schema) {
+            std::string ln = to_lower(sc.name);
+            if (wanted.contains(ln)) {
+                filtered.push_back(sc);
+                if (sc.col_id > 0) col_filter.col_ids.insert(sc.col_id);
+                col_filter.lower_names.insert(ln);
+                if (!sc.source_name.empty()) col_filter.lower_names.insert(to_lower(sc.source_name));
+            }
+        }
+        if (filtered.size() == wanted.size() && !filtered.empty()) {
+            active_schema = std::move(filtered);
+            use_filter = true;
+        }
+    }
+
+    for (const auto& sc : active_schema) {
+        ResultColumn rc;
+        rc.name = sc.name;
+        rc.col_id = sc.col_id;
+        rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+        rc.decimal_precision = sc.decimal_precision;
+        rc.decimal_scale = sc.decimal_scale;
+        rc.vec_dim = sc.vec_dim;
+        rc.vec_elem = sc.vec_elem;
+        snap.delta_rows.columns.push_back(std::move(rc));
+    }
+    {
+        ResultColumn rid;
+        rid.name = "__warp_rowid__";
+        rid.dtype = WarpType::INT64;
+        snap.delta_rows.columns.push_back(std::move(rid));
+    }
+
+    for (const auto& sref : m.segments) {
+        std::string seg_dir = dir_path + "/" + sref.rel_dir;
+        auto it = indexed_seg_pos.find(sref.seg_id);
+        if (it != indexed_seg_pos.end()) {
+            size_t pos = it->second;
+            size_t words = static_cast<size_t>((sref.num_rows + 63) / 64);
+            std::vector<uint64_t> eff(words, 0ULL);
+            if (!sref.tombstone_file.empty()) {
+                ScopedMmap tomb_map(seg_dir + "/" + sref.tombstone_file);
+                if (tomb_map.ok && tomb_map.ptr && tomb_map.size >= 8) {
+                    const auto* tw = reinterpret_cast<const uint64_t*>(tomb_map.ptr);
+                    size_t nw = std::min<size_t>(words, tomb_map.size / 8);
+                    for (size_t wi = 0; wi < nw; ++wi) eff[wi] |= tw[wi];
+                }
+            }
+            auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+            if (wdit != wal_st.seg_deletes.end()) {
+                for (int64_t r : wdit->second) {
+                    if (r >= 0 && r < sref.num_rows) {
+                        eff[static_cast<size_t>(r) >> 6] |= (1ULL << (static_cast<uint32_t>(r) & 63u));
+                    }
+                }
+            }
+            int64_t del_cnt = 0;
+            for (uint64_t w : eff) del_cnt += static_cast<int64_t>(__builtin_popcountll(w));
+            snap.base_deleted_rows += del_cnt;
+            snap.base_live_rows += std::max<int64_t>(0, sref.num_rows - del_cnt);
+            if (del_cnt > 0) snap.seg_effective_tombstones[pos] = std::move(eff);
+        } else {
+            if (sref.num_rows <= sref.deleted_count) continue;
+            auto seg_tm = open_table_meta(seg_dir, m.name);
+            std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
+            auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+            const std::unordered_set<int64_t>* extra_del =
+                (wdit != wal_st.seg_deletes.end() && !wdit->second.empty()) ? &wdit->second : nullptr;
+            auto raw_seg = read_segment_as_result_impl(
+                *seg_tm, tpath, sref.seg_id, use_filter ? &col_filter : nullptr, extra_del);
+            append_result_into(snap.delta_rows, align_result_to_schema(raw_seg, active_schema, true));
+        }
+    }
+
+    append_live_wal_rows_aligned(snap.delta_rows, wal_frames, wal_st, active_schema, true);
+    snap.delta_live_rows = snap.delta_rows.num_rows;
+    return snap;
 }
 
 V4TxSnapshot v4_capture_snapshot(const std::string& dir_path) {

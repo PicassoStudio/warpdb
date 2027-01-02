@@ -117,6 +117,11 @@ struct SelectItemAst {
     std::string alias;
 };
 
+struct TvfNamedArgAst {
+    std::string name; // lowercased; empty for positional arg
+    ExprAstPtr expr;
+};
+
 struct TableSourceAst {
     std::string table_name;
     std::string file_path;   // non-empty for FROM 'file.parquet' / read_parquet(...) / read_csv(...) / delta_scan(...) / iceberg_scan(...)
@@ -126,8 +131,9 @@ struct TableSourceAst {
     std::string alias;
     std::vector<std::string> col_aliases;
     std::vector<std::vector<ExprAstPtr>> values_rows; // FROM (VALUES (...), (...))
-    std::string tvf_name;                             // "generate_series" or "range"
+    std::string tvf_name;                             // "generate_series", "range", "fts_search", "vec_search", "hybrid_search"
     std::vector<ExprAstPtr> tvf_args;
+    std::vector<TvfNamedArgAst> tvf_named_args;
     int64_t time_travel_version = -1;  // Delta VERSION AS OF / version => N
     int64_t time_travel_snapshot = -1; // Iceberg SNAPSHOT AS OF / snapshot_id => ID
     bool is_lateral = false;
@@ -221,7 +227,17 @@ struct ColumnDefAst {
     ExprAstPtr default_expr;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
+    VecElem vec_elem = VecElem::F32;
     bool not_null = false;
+};
+
+struct OnConflictAst {
+    enum class Action { None, DoNothing, DoUpdate };
+    Action action = Action::None;
+    std::vector<std::string> target_cols;
+    std::vector<std::pair<std::string, ExprAstPtr>> assignments;
+    ExprAstPtr where_expr;
 };
 
 struct InsertStmt {
@@ -229,6 +245,7 @@ struct InsertStmt {
     std::vector<std::string> col_names;
     std::vector<std::vector<ExprAstPtr>> values_rows;
     QueryStmtPtr query;
+    OnConflictAst on_conflict;
 };
 
 struct DeleteStmt {
@@ -262,10 +279,18 @@ struct CreateIndexStmt {
     std::string index_name;
     std::string table_name;
     std::string col_name;
+    std::vector<std::string> col_names;
+    std::vector<float> field_weights;
     std::string using_method = "ivfpq";
     std::string metric = "cosine";
     int32_t nlist = 0;
     int32_t pq_m = 0;
+    std::string tokenizer = "tech_code";
+    std::string stemmer = "none";
+    std::string stopwords = "none";
+    float bm25_k1 = 1.2f;
+    float bm25_b = 0.75f;
+    bool store_positions = false;
     bool if_not_exists = false;
 };
 
@@ -273,6 +298,12 @@ struct DropIndexStmt {
     std::string index_name;
     std::string table_name;
     bool if_exists = false;
+};
+
+struct ReindexStmt {
+    std::string index_name; // empty when REINDEX TABLE <tbl>
+    std::string table_name;
+    bool is_table = false;
 };
 
 struct SetStmt {
@@ -300,6 +331,7 @@ struct ParsedStmt {
         DropTable,
         DropView,
         DropIndex,
+        Reindex,
         Insert,
         Delete,
         Update,
@@ -331,6 +363,7 @@ struct ParsedStmt {
     VacuumStmt vacuum_stmt;
     CreateIndexStmt create_index_stmt;
     DropIndexStmt drop_index_stmt;
+    ReindexStmt reindex_stmt;
     SetStmt set_stmt;
     PragmaStmt pragma_stmt;
     std::string target_name;

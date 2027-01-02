@@ -74,11 +74,15 @@ struct CudaColBinding {
     int32_t used_pos = 0;     // index into cols_used_per_slot[table_slot]
     int32_t phys_scale = 0;
     int32_t decimal_scale = 0;
+    int32_t vec_dim = 0;
     WarpType dtype = WarpType::INT64;
     PhysEncoding phys = PhysEncoding::RAW;
+    VecElem vec_elem = VecElem::F32;
     bool has_nulls = false;
     bool is_list_f32 = false;   // LIST<FLOAT32> flat vector column
+    bool is_fixed_vec = false;  // FIXED_VEC<F32|F16|Q8_0|B1> flat stride column
     bool is_german_str = false; // GERMAN_STRING (16B structs + blob buffer)
+    bool reserved0 = false;
 };
 
 struct CudaAggItem {
@@ -112,12 +116,14 @@ struct CudaVecTopKSpec {
     int32_t id_col_bind = -1;
     float query_inv_norm = 1.0f;
     int32_t dim = 0;
+    int32_t row_bytes = 0;
     int32_t top_k = 10;
     int32_t score_out_idx = 0;
+    int32_t sm_arch = 80;
     VecScoreMode score_mode = VecScoreMode::Raw;
+    VecElem vec_elem = VecElem::F32;
+    bool is_fixed_vec = false;
     bool desc = true;
-    bool reserved0 = false;
-    bool reserved1 = false;
 };
 
 struct CudaOrderTopKSpec {
@@ -236,6 +242,37 @@ public:
         volatile uint32_t* cancel_flag,
         double* out_compile_ms = nullptr,
         bool* out_cache_hit = nullptr);
+
+    // Direct GPU exact top-K scan for FIXED_VEC<F32|F16|Q8_0|B1> (used by vec_search / hybrid_search TVFs).
+    std::optional<std::vector<std::pair<double, int64_t>>> search_fixed_vec_gpu(
+        const uint8_t* raw_vec_data,
+        size_t raw_vec_bytes,
+        VecElem vec_elem,
+        int32_t dim,
+        const uint8_t* valid,
+        const uint64_t* tombstone,
+        int64_t n_rows,
+        const float* query_f32,
+        AnnMetric metric,
+        int32_t top_k,
+        bool use_cache,
+        volatile uint32_t* cancel_flag,
+        double* out_compile_ms = nullptr,
+        bool* out_cache_hit = nullptr);
+
+    // GPU-accelerated coarse list assignment + residual PQ encoding for IVF-PQ index build.
+    bool encode_ivfpq_gpu(
+        const float* vecs_f32,
+        size_t n_live,
+        uint32_t dim,
+        const float* centroids,
+        uint32_t nlist,
+        const float* codebooks,
+        uint32_t pq_m,
+        uint32_t pq_ksub,
+        bool norm_cosine,
+        std::vector<uint32_t>& out_row_list,
+        std::vector<uint8_t>& out_row_codes);
 
     struct Impl;
 

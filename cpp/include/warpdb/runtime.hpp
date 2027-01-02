@@ -413,7 +413,8 @@ private:
     void prepare_v4_scope_tables(
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         bool force_materialize_tombstones,
-        const std::unordered_set<std::string>* referenced_tables = nullptr);
+        const std::unordered_set<std::string>* referenced_tables = nullptr,
+        const std::unordered_set<std::string>* skip_materialize_tables = nullptr);
     void invalidate_v4_cache(const std::string& v4_root_dir);
     void tx_lock_table_ex(const std::string& dir_path);
     bool tx_acquire_autocommit_ex(const std::string& dir_path);

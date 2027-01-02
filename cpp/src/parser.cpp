@@ -411,6 +411,32 @@ public:
             } else {
                 out.insert_stmt.query = parse_query();
             }
+            if (match_kw("ON")) {
+                expect_kw("CONFLICT");
+                expect(TokKind::LParen, "'('");
+                do {
+                    out.insert_stmt.on_conflict.target_cols.push_back(parse_ident_name());
+                } while (match(TokKind::Comma));
+                expect(TokKind::RParen, "')'");
+                expect_kw("DO");
+                if (match_kw("NOTHING")) {
+                    out.insert_stmt.on_conflict.action = OnConflictAst::Action::DoNothing;
+                } else if (match_kw("UPDATE")) {
+                    out.insert_stmt.on_conflict.action = OnConflictAst::Action::DoUpdate;
+                    expect_kw("SET");
+                    do {
+                        std::string cname = parse_ident_name();
+                        expect(TokKind::Eq, "'='");
+                        ExprAstPtr val = parse_expr();
+                        out.insert_stmt.on_conflict.assignments.emplace_back(std::move(cname), std::move(val));
+                    } while (match(TokKind::Comma));
+                    if (match_kw("WHERE")) {
+                        out.insert_stmt.on_conflict.where_expr = parse_expr();
+                    }
+                } else {
+                    err("Expected NOTHING or UPDATE after ON CONFLICT (...) DO");
+                }
+            }
             match(TokKind::Semicolon);
             expect(TokKind::Eof);
             return out;
@@ -483,6 +509,26 @@ public:
             match_kw("TABLE");
             out.kind = ParsedStmt::Kind::TruncateTable;
             out.target_name = parse_ident_name();
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("REINDEX")) {
+            next();
+            out.kind = ParsedStmt::Kind::Reindex;
+            if (match_kw("TABLE")) {
+                out.reindex_stmt.is_table = true;
+                out.reindex_stmt.table_name = parse_ident_name();
+                out.target_name = out.reindex_stmt.table_name;
+            } else {
+                match_kw("INDEX");
+                out.reindex_stmt.is_table = false;
+                out.reindex_stmt.index_name = parse_ident_name();
+                out.target_name = out.reindex_stmt.index_name;
+                if (match_kw("ON")) {
+                    out.reindex_stmt.table_name = parse_ident_name();
+                }
+            }
             match(TokKind::Semicolon);
             expect(TokKind::Eof);
             return out;
@@ -677,8 +723,27 @@ public:
                     out.create_index_stmt.using_method = to_lower(parse_ident_name());
                 }
                 expect(TokKind::LParen, "'('");
-                out.create_index_stmt.col_name = parse_ident_name();
+                bool had_inline_weight = false;
+                std::vector<float> inline_weights;
+                for (;;) {
+                    std::string cname = parse_ident_name();
+                    float w = 1.0f;
+                    if (match(TokKind::Colon)) {
+                        if (!check(TokKind::IntLit) && !check(TokKind::FloatLit)) {
+                            err("Expected numeric field weight after ':'");
+                        }
+                        w = std::stof(next().text);
+                        had_inline_weight = true;
+                    }
+                    out.create_index_stmt.col_names.push_back(std::move(cname));
+                    inline_weights.push_back(w);
+                    if (!match(TokKind::Comma)) break;
+                }
                 expect(TokKind::RParen, "')'");
+                if (!out.create_index_stmt.col_names.empty()) {
+                    out.create_index_stmt.col_name = out.create_index_stmt.col_names[0];
+                }
+                if (had_inline_weight) out.create_index_stmt.field_weights = std::move(inline_weights);
                 if (match_kw("WITH")) {
                     expect(TokKind::LParen, "'('");
                     if (!check(TokKind::RParen)) {
@@ -694,6 +759,40 @@ public:
                             } else if (k == "metric") {
                                 if (check(TokKind::StrLit)) out.create_index_stmt.metric = to_lower(next().text);
                                 else out.create_index_stmt.metric = to_lower(parse_ident_name());
+                            } else if (k == "tokenizer") {
+                                if (check(TokKind::StrLit)) out.create_index_stmt.tokenizer = to_lower(next().text);
+                                else out.create_index_stmt.tokenizer = to_lower(parse_ident_name());
+                            } else if (k == "stemmer") {
+                                if (check(TokKind::StrLit)) out.create_index_stmt.stemmer = to_lower(next().text);
+                                else out.create_index_stmt.stemmer = to_lower(parse_ident_name());
+                            } else if (k == "stopwords") {
+                                if (check(TokKind::StrLit)) out.create_index_stmt.stopwords = to_lower(next().text);
+                                else out.create_index_stmt.stopwords = to_lower(parse_ident_name());
+                            } else if (k == "k1" || k == "bm25_k1") {
+                                if (!check(TokKind::IntLit) && !check(TokKind::FloatLit)) err("Expected number for k1");
+                                out.create_index_stmt.bm25_k1 = std::stof(next().text);
+                            } else if (k == "b" || k == "bm25_b") {
+                                if (!check(TokKind::IntLit) && !check(TokKind::FloatLit)) err("Expected number for b");
+                                out.create_index_stmt.bm25_b = std::stof(next().text);
+                            } else if (k == "positions" || k == "store_positions") {
+                                if (match_kw("TRUE")) out.create_index_stmt.store_positions = true;
+                                else if (match_kw("FALSE")) out.create_index_stmt.store_positions = false;
+                                else if (check(TokKind::IntLit)) out.create_index_stmt.store_positions = (std::stoll(next().text) != 0);
+                                else err("Expected boolean for positions");
+                            } else if (k == "weights" || k == "field_weights") {
+                                if (!check(TokKind::StrLit)) err("Expected string for weights (e.g. '3.0,1.0')");
+                                std::string ws = next().text;
+                                out.create_index_stmt.field_weights.clear();
+                                size_t pos = 0;
+                                while (pos <= ws.size()) {
+                                    size_t comma = ws.find(',', pos);
+                                    std::string tok = (comma == std::string::npos) ? ws.substr(pos) : ws.substr(pos, comma - pos);
+                                    size_t colon = tok.find(':');
+                                    std::string num_s = (colon != std::string::npos) ? tok.substr(colon + 1) : tok;
+                                    out.create_index_stmt.field_weights.push_back(std::stof(num_s));
+                                    if (comma == std::string::npos) break;
+                                    pos = comma + 1;
+                                }
                             } else {
                                 err("Unknown CREATE INDEX WITH option: " + k);
                             }
@@ -874,6 +973,23 @@ private:
             return td.dtype == WarpType::LIST ? "LIST" : "MAP";
         }
 
+        if (u == "VECTOR" || u == "VECTOR_F32" || u == "VECTOR_F16" || u == "HALFVEC" ||
+            u == "VECTOR_Q8" || u == "VECTOR_Q8_0" || u == "VECTOR_B1" || u == "BITVEC") {
+            VecElem ve = VecElem::F32;
+            if (u == "VECTOR_F16" || u == "HALFVEC") ve = VecElem::F16;
+            else if (u == "VECTOR_Q8" || u == "VECTOR_Q8_0") ve = VecElem::Q8_0;
+            else if (u == "VECTOR_B1" || u == "BITVEC") ve = VecElem::B1;
+            expect(TokKind::LParen, "'('");
+            if (!check(TokKind::IntLit)) err("Expected positive integer dimension for " + u);
+            int32_t vdim = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
+            if (vdim <= 0 || vdim > kMaxVecDim) err("Vector dimension out of range (1.." + std::to_string(kMaxVecDim) + ")");
+            expect(TokKind::RParen, "')'");
+            td = TypeDesc::fixed_vec(ve, vdim);
+            bool became_list = parse_array_brackets(td);
+            if (out_td) *out_td = std::move(td);
+            return became_list ? "LIST" : "FIXED_VEC";
+        }
+
         int32_t loc_prec = 0, loc_scale = 0;
         std::string res = t;
         if (u == "DOUBLE" && match_kw("PRECISION")) {
@@ -914,7 +1030,12 @@ private:
     ColumnDefAst parse_column_def() {
         ColumnDefAst cd;
         cd.name = parse_ident_name();
-        cd.type_name = parse_type_name(&cd.decimal_precision, &cd.decimal_scale);
+        TypeDesc td;
+        cd.type_name = parse_type_name(&cd.decimal_precision, &cd.decimal_scale, &td);
+        if (td.dtype == WarpType::FIXED_VEC) {
+            cd.vec_dim = td.vec_dim;
+            cd.vec_elem = td.vec_elem;
+        }
         for (;;) {
             if (match_kw("NOT")) {
                 expect_kw("NULL");
@@ -1382,12 +1503,24 @@ private:
             if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
         }
-        if ((check_kw("GENERATE_SERIES") || check_kw("RANGE")) && cur(1).kind == TokKind::LParen) {
+        if ((check_kw("GENERATE_SERIES") || check_kw("RANGE") ||
+             check_kw("FTS_SEARCH") || check_kw("VEC_SEARCH") || check_kw("HYBRID_SEARCH")) &&
+            cur(1).kind == TokKind::LParen) {
             ts.tvf_name = to_lower(next().text);
             expect(TokKind::LParen, "'('");
             if (!check(TokKind::RParen)) {
                 for (;;) {
-                    ts.tvf_args.push_back(parse_expr());
+                    if ((cur().kind == TokKind::Ident || cur().kind == TokKind::QuotedIdent) &&
+                        (cur(1).kind == TokKind::FatArrow || cur(1).kind == TokKind::ColonEq)) {
+                        std::string arg_name = to_lower(next().text);
+                        next(); // consume '=>' or ':='
+                        ExprAstPtr val = parse_expr();
+                        ts.tvf_named_args.push_back({std::move(arg_name), std::move(val)});
+                    } else {
+                        ExprAstPtr val = parse_expr();
+                        ts.tvf_args.push_back(val);
+                        ts.tvf_named_args.push_back({"", std::move(val)});
+                    }
                     if (!match(TokKind::Comma)) break;
                 }
             }

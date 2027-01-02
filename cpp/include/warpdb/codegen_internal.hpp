@@ -85,6 +85,7 @@ inline std::string cpp_zero_val(WarpType dt) {
     if (dt == WarpType::UUID) return "WarpUuid{}";
     if (dt == WarpType::INTERVAL) return "WarpInterval{}";
     if (dt == WarpType::INET) return "WarpInet{}";
+    if (dt == WarpType::FIXED_VEC) return "static_cast<const uint8_t*>(nullptr)";
     if (is_nested(dt)) return "WarpNested{}";
     return std::string(cpp_type_name(dt)) + "(0)";
 }
@@ -148,6 +149,8 @@ inline std::string cpp_lit(const ExprIR& e) {
         case WarpType::GERMAN_STRING:
         case WarpType::BYTEA:
             return "gs_lit(\"" + cpp_escape(e.sval) + "\", " + std::to_string(e.sval.size()) + "U)";
+        case WarpType::FIXED_VEC:
+            return "static_cast<const uint8_t*>(nullptr)";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP:
@@ -175,6 +178,7 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::BOOL: return "uint8_t(1)";
         case WarpType::GERMAN_STRING:
         case WarpType::BYTEA: return "GSView{}";
+        case WarpType::FIXED_VEC: return "static_cast<const uint8_t*>(nullptr)";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested{}";
@@ -201,6 +205,7 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::BOOL: return "uint8_t(0)";
         case WarpType::GERMAN_STRING:
         case WarpType::BYTEA: return "GSView{}";
+        case WarpType::FIXED_VEC: return "static_cast<const uint8_t*>(nullptr)";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested{}";
@@ -1171,6 +1176,7 @@ public:
         });
     }
     static std::string phys_cpp_type(const ColumnMeta& cm) {
+        if (cm.dtype == WarpType::FIXED_VEC) return "uint8_t";
         if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::SCALED_U8 ||
             cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32) return "uint8_t";
         if (cm.phys_encoding == PhysEncoding::DICT_U16 || cm.phys_encoding == PhysEncoding::FOR_U16) return "uint16_t";

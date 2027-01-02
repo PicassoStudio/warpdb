@@ -23,6 +23,7 @@ void scan_max_param_source(const TableSourceAst& ts, int32_t& max_id) {
         for (const auto& c : r) scan_max_param_expr(c, max_id);
     }
     for (const auto& a : ts.tvf_args) scan_max_param_expr(a, max_id);
+    for (const auto& na : ts.tvf_named_args) scan_max_param_expr(na.expr, max_id);
 }
 
 void scan_max_param_select(const SelectStmt& s, int32_t& max_id) {

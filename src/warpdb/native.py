@@ -455,14 +455,14 @@ def export_result_to_arrow(lib: ctypes.CDLL, res_ptr: int) -> pa.Table:
 def register_arrow_native(lib: ctypes.CDLL, sess_ptr: int, name: str, table: pa.Table) -> None:
     """Import a PyArrow Table into WarpDB zero-disk POSIX SHM via Arrow C Data Interface."""
     cols: List[pa.Array] = []
-    names: List[str] = []
+    fields: List[pa.Field] = []
     for idx, field in enumerate(table.schema):
         arr = table.column(idx).combine_chunks()
         if pa.types.is_string_view(arr.type) or pa.types.is_dictionary(arr.type):
             arr = arr.cast(pa.string())
         cols.append(arr)
-        names.append(field.name)
-    batch = pa.RecordBatch.from_arrays(cols, names=names)
+        fields.append(pa.field(field.name, arr.type, nullable=field.nullable, metadata=field.metadata))
+    batch = pa.RecordBatch.from_arrays(cols, schema=pa.schema(fields, metadata=table.schema.metadata))
     schema = _ArrowSchema()
     array = _ArrowArray()
     batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))

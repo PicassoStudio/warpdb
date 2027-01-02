@@ -1460,6 +1460,34 @@ JitRunOutcome InProcJitBackend::execute(
             std::memcpy(&hi, reinterpret_cast<const uint8_t*>(&iv) + 8, 8);
             hp.i128_lo = lo;
             hp.i128_hi = hi;
+        } else if (wt == WarpType::FIXED_VEC) {
+            if (raw_params) {
+                auto rit = raw_params->find(kv.first);
+                if (rit != raw_params->end() && !rit->second.is_null) {
+                    const auto& pv = rit->second;
+                    if (pv.vec_elem == VecElem::Q8_0 && !pv.vec_raw.empty()) {
+                        hp.kind = 7;
+                        hp.sval = reinterpret_cast<const char*>(pv.vec_raw.data());
+                        hp.slen = pv.vec_raw.size();
+                        hp.ival = pv.vec_dim;
+                    } else if (pv.vec_elem == VecElem::F16 && !pv.vec_raw.empty()) {
+                        hp.kind = 8;
+                        hp.sval = reinterpret_cast<const char*>(pv.vec_raw.data());
+                        hp.slen = pv.vec_raw.size();
+                        hp.ival = pv.vec_dim;
+                    } else if (pv.vec_elem == VecElem::B1 && !pv.vec_raw.empty()) {
+                        hp.kind = 9;
+                        hp.sval = reinterpret_cast<const char*>(pv.vec_raw.data());
+                        hp.slen = pv.vec_raw.size();
+                        hp.ival = pv.vec_dim;
+                    } else {
+                        hp.kind = 6;
+                        hp.sval = reinterpret_cast<const char*>(pv.fvec.data());
+                        hp.slen = pv.fvec.size() * sizeof(float);
+                        hp.ival = static_cast<int64_t>(pv.fvec.size());
+                    }
+                }
+            }
         } else {
             hp.kind = 0;
             hp.ival = std::strtoll(kv.second.c_str(), nullptr, 10);
@@ -1502,6 +1530,8 @@ JitRunOutcome InProcJitBackend::execute(
         rc.dtype = oc.expr->dtype;
         rc.decimal_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
         rc.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
+        rc.vec_dim = oc.vec_dim > 0 ? oc.vec_dim : oc.expr->vec_dim;
+        rc.vec_elem = (oc.vec_dim > 0) ? oc.vec_elem : oc.expr->vec_elem;
         rc.nullable = oc.expr->nullable;
         rc.dict_values = oc.dict_values;
         collector.table.columns.push_back(std::move(rc));

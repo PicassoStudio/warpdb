@@ -462,6 +462,7 @@ void write_result_to_csv(const ResultTable& rt, const std::string& csv_path) {
                     write_csv_escaped(f, s);
                     break;
                 }
+                case WarpType::FIXED_VEC:
                 case WarpType::LIST:
                 case WarpType::STRUCT:
                 case WarpType::MAP: {

@@ -1,9 +1,11 @@
 #include "warpdb/auto_param.hpp"
 #include "warpdb/ivfpq_index.hpp"
 #include "warpdb/lakehouse_io.hpp"
+#include "warpdb/retrieval_exec.hpp"
 #include "warpdb/runtime_internal.hpp"
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/mmap_cache.hpp"
+#include "warpdb/vec_simd.hpp"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -766,6 +768,22 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
             n->kind = ExprAst::Kind::LitInet;
             n->inet_val = reinterpret_cast<const WarpInet*>(col.data.data())[row];
             n->sval = format_inet_literal(n->inet_val);
+            return n;
+        }
+        case WarpType::FIXED_VEC: {
+            size_t rb = vec_row_bytes(col.vec_elem, col.vec_dim);
+            std::vector<float> tmp(static_cast<size_t>(std::max<int32_t>(0, col.vec_dim)));
+            if (rb > 0 && col.vec_dim > 0) {
+                decode_vec_row_to_f32(col.data.data() + static_cast<size_t>(row) * rb, col.vec_elem, col.vec_dim, tmp.data());
+            }
+            n->kind = ExprAst::Kind::ListLit;
+            n->args.reserve(tmp.size());
+            for (float fv : tmp) {
+                auto el = std::make_shared<ExprAst>();
+                el->kind = ExprAst::Kind::LitFloat;
+                el->dval = static_cast<double>(fv);
+                n->args.push_back(std::move(el));
+            }
             return n;
         }
         case WarpType::BYTEA: {
@@ -2462,7 +2480,59 @@ ExecResult Session::execute_select_stmt(
             return;
         }
         if (!ts.tvf_name.empty()) {
-            ResultTable trt = build_tvf_series_result(ts.tvf_name, ts.tvf_args, ts.col_aliases, opts.params, memory_limit_bytes_);
+            ResultTable trt;
+            if (is_retrieval_tvf_name(ts.tvf_name)) {
+                RetrievalExecContext rctx;
+                rctx.scope_tables = &scope_tables;
+                rctx.params = &opts.params;
+                rctx.mmap_cache = mmap_cache_.get();
+                if (&ts == &resolved.from && resolved.joins.empty() && resolved.where_expr) {
+                    rctx.outer_where = &resolved.where_expr;
+                }
+                rctx.source_alias = ts.alias;
+                rctx.default_nprobe = ann_nprobe_ > 0 ? ann_nprobe_ : 16;
+                rctx.default_rerank_k = ann_rerank_k_;
+                if (gpu_mode_ != GpuMode::Off && gpu_device_summary().available) {
+                    const auto gsum = gpu_device_summary();
+                    const bool forced_gpu = (gpu_mode_ == GpuMode::On);
+                    const uint64_t gmem_budget = gpu_memory_limit_bytes_;
+                    rctx.gpu_exact_vec_hook = [this, gsum, forced_gpu, gmem_budget, &opts](
+                        const TableMeta&, const ColumnMeta& vcm,
+                        const uint8_t* raw_data, size_t raw_bytes,
+                        const uint8_t* valid, const uint64_t* tomb, const uint64_t* allow_bits,
+                        int64_t n_rows, const float* qf32, int32_t dim, AnnMetric metric, int32_t top_k,
+                        std::vector<std::pair<double, int64_t>>& out_top) -> bool {
+                        if (allow_bits != nullptr || top_k <= 0 || top_k > 256) return false;
+                        uint64_t work_bytes = static_cast<uint64_t>(std::max<int64_t>(0, n_rows)) *
+                                              static_cast<uint64_t>(vec_row_bytes(vcm.vec_elem, dim));
+                        bool cost_ok = false;
+                        if (forced_gpu) {
+                            cost_ok = true;
+                        } else if (gsum.unified_ats) {
+                            cost_ok = (work_bytes >= 8ULL * 1024ULL * 1024ULL) ||
+                                      (static_cast<uint64_t>(n_rows) * static_cast<uint64_t>(dim) >= 4000000ULL);
+                        } else {
+                            bool fits = (gmem_budget == 0ULL) || (work_bytes <= gmem_budget / 2ULL);
+                            cost_ok = fits && ((work_bytes >= 32ULL * 1024ULL * 1024ULL) ||
+                                               (static_cast<uint64_t>(n_rows) * static_cast<uint64_t>(dim) >= 32000000ULL));
+                        }
+                        if (!cost_ok) return false;
+                        auto gres = ensure_cuda_backend()->search_fixed_vec_gpu(
+                            raw_data, raw_bytes, vcm.vec_elem, dim, valid, tomb, n_rows,
+                            qf32, metric, top_k, opts.use_cache, cancel_flag_ptr_);
+                        if (!gres.has_value()) return false;
+                        out_top = std::move(*gres);
+                        return true;
+                    };
+                }
+                trt = execute_retrieval_tvf(ts, rctx);
+                ts.table_name = store_ephemeral_rt(trt, "_ret_");
+                ts.tvf_name.clear();
+                ts.tvf_args.clear();
+                ts.tvf_named_args.clear();
+                return;
+            }
+            trt = build_tvf_series_result(ts.tvf_name, ts.tvf_args, ts.col_aliases, opts.params, memory_limit_bytes_);
             ts.table_name = store_ephemeral_rt(trt, "_tvf_");
             ts.tvf_name.clear();
             ts.tvf_args.clear();
@@ -4387,8 +4457,24 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     }
     if (!wants_nearest) return std::nullopt;
 
-    auto extract_fvec = [](const ExprIRPtr& arg, std::vector<float>& out) -> bool {
-        if (!arg || arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
+    auto extract_fvec = [&](const ExprIRPtr& arg, std::vector<float>& out) -> bool {
+        if (!arg) return false;
+        if (arg->kind == ExprIR::Kind::Param) {
+            auto pit = opts.params.find(static_cast<int32_t>(arg->ival));
+            if (pit == opts.params.end() || pit->second.is_null) return false;
+            const auto& pv = pit->second;
+            if (!pv.fvec.empty() && pv.fvec.size() <= 16384) {
+                out = pv.fvec;
+                return true;
+            }
+            if (pv.dtype == WarpType::FIXED_VEC && pv.vec_dim > 0 && pv.vec_dim <= 16384 && !pv.vec_raw.empty()) {
+                out.resize(static_cast<size_t>(pv.vec_dim));
+                decode_vec_row_to_f32(pv.vec_raw.data(), pv.vec_elem, pv.vec_dim, out.data());
+                return true;
+            }
+            return false;
+        }
+        if (arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
         if (arg->args.empty() || arg->args.size() > 16384) return false;
         out.clear();
         out.reserve(arg->args.size());
@@ -4423,14 +4509,16 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     if (col_arg->col_index < 0 || static_cast<size_t>(col_arg->col_index) >= tbl.columns.size()) return std::nullopt;
     const auto& vcm = tbl.columns[static_cast<size_t>(col_arg->col_index)];
 
-    // Find matching IVF-PQ index
+    // Find matching IVF-PQ index (by col_id or col_name + structural validity)
     const TableIndexMeta* chosen = nullptr;
     for (const auto& ix : tbl.indexes) {
+        bool col_ok = (ix.col_id > 0 && vcm.col_id > 0) ? (ix.col_id == vcm.col_id)
+                                                       : (to_lower(ix.col_name) == to_lower(vcm.name));
         if (to_lower(ix.index_type) == "ivfpq" &&
-            to_lower(ix.col_name) == to_lower(vcm.name) &&
+            col_ok &&
             parse_ann_metric(ix.metric) == req_metric &&
             ix.dim == static_cast<int32_t>(qvec.size()) &&
-            ix.built_epoch == tbl.epoch) {
+            is_table_index_structurally_valid(tbl, ix)) {
             chosen = &ix;
             break;
         }
@@ -4453,11 +4541,15 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     mmap_cache_->bind_table(*disk_tables[0].meta, {vcm}, need_tomb, bound);
     const auto& ht = bound.tables[0];
     const auto& hc = ht.cols[static_cast<size_t>(col_arg->col_index)];
-    if (hc.n_children < 1 || !hc.children || !hc.children[0].data) return std::nullopt;
+    const bool is_fvec = (vcm.dtype == WarpType::FIXED_VEC && vcm.vec_dim == static_cast<int32_t>(qvec.size()));
+    if (!is_fvec && (hc.n_children < 1 || !hc.children || !hc.children[0].data)) return std::nullopt;
+    if (is_fvec && !hc.data) return std::nullopt;
 
-    const auto* v_offs = static_cast<const int32_t*>(hc.data);
-    const auto* v_ch0 = static_cast<const float*>(hc.children[0].data);
-    const int64_t flat_len = static_cast<int64_t>(hc.children[0].data_bytes / sizeof(float));
+    const auto* v_offs = is_fvec ? nullptr : static_cast<const int32_t*>(hc.data);
+    const auto* v_ch0 = is_fvec ? nullptr : static_cast<const float*>(hc.children[0].data);
+    const int64_t flat_len = is_fvec ? 0 : static_cast<int64_t>(hc.children[0].data_bytes / sizeof(float));
+    const auto* v_raw_fv = is_fvec ? static_cast<const uint8_t*>(hc.data) : nullptr;
+    const size_t v_fv_rb = is_fvec ? vec_row_bytes(vcm.vec_elem, vcm.vec_dim) : 0;
     const auto* v_valid = hc.valid ? static_cast<const uint8_t*>(hc.valid) : nullptr;
     const auto* tomb = need_tomb ? static_cast<const uint64_t*>(ht.tombstone) : nullptr;
 
@@ -4474,9 +4566,16 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     double compile_ms = 0.0;
     bool cache_hit = true;
 
+    const auto gpu_sum = gpu_device_summary();
+    const uint64_t est_probed = (ivf.nlist() > 0)
+                                    ? ((ivf.indexed_rows() * static_cast<uint64_t>(std::min<int32_t>(ann_nprobe_, static_cast<int32_t>(ivf.nlist())))) / ivf.nlist())
+                                    : 0ULL;
+    const bool gpu_cost_ok = gpu_sum.unified_ats
+                                 ? (est_probed * ivf.pq_m() >= 524288ULL && ivf.pq_m() * ivf.pq_ksub() <= 8192U)
+                                 : (ivf.indexed_rows() >= 5000000ULL);
     const bool try_gpu = (gpu_mode_ != GpuMode::Off) &&
-                         (gpu_mode_ == GpuMode::On || ivf.indexed_rows() >= 5000000ULL) &&
-                         gpu_device_summary().available;
+                         (gpu_mode_ == GpuMode::On || gpu_cost_ok) &&
+                         gpu_sum.available;
     if (try_gpu) {
         auto gres = ensure_cuda_backend()->search_ivfpq_gpu(
             ivf, qvec.data(), dim, ann_nprobe_, rerank_k, tomb, ht.num_rows,
@@ -4490,62 +4589,32 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
         cands = search_ivfpq_cpu(ivf, qvec.data(), dim, ann_nprobe_, rerank_k, tomb, ht.num_rows);
     }
 
-    // Exact FP32 rerank of IVF-PQ candidates + exact delta scan of any unindexed rows >= indexed_base_rows
+    // Prepare quantized query row if table column is FIXED_VEC<F16|Q8_0|B1>
+    std::vector<uint8_t> q_fv_row;
+    if (is_fvec) {
+        q_fv_row.assign(v_fv_rb, 0U);
+        encode_f32_to_vec_row(qvec.data(), vcm.vec_elem, dim, q_fv_row.data());
+    }
+
+    // Exact SIMD rerank of IVF-PQ candidates + exact delta scan of any unindexed rows >= indexed_base_rows
     const float* qp = qvec.data();
     auto exact_score = [&](int64_t r) -> double {
+        if (is_fvec) {
+            int32_t m_id = (inner->op == "VEC_L2") ? 1 : ((inner->op == "VEC_DOT") ? 2 : 0);
+            double v = score_fixed_vec_row(v_raw_fv + static_cast<size_t>(r) * v_fv_rb, q_fv_row.data(), vcm.vec_elem, dim, m_id);
+            if (inner->op == "VEC_DOT" && smode == VecScoreMode::NegDot) return -v;
+            if (inner->op == "VEC_COSINE" && smode == VecScoreMode::OneMinusCosine) return 1.0 - v;
+            return v;
+        }
         const float* __restrict vp = v_ch0 + v_offs[r];
         if (inner->op == "VEC_DOT") {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            int32_t d = 0;
-            for (; d + 4 <= dim; d += 4) {
-                s0 += vp[d + 0] * qp[d + 0];
-                s1 += vp[d + 1] * qp[d + 1];
-                s2 += vp[d + 2] * qp[d + 2];
-                s3 += vp[d + 3] * qp[d + 3];
-            }
-            double acc = static_cast<double>(s0) + static_cast<double>(s1) +
-                         static_cast<double>(s2) + static_cast<double>(s3);
-            for (; d < dim; ++d) acc += static_cast<double>(vp[d]) * static_cast<double>(qp[d]);
+            double acc = static_cast<double>(simd_dot_f32(vp, qp, dim));
             return (smode == VecScoreMode::NegDot) ? (-acc) : acc;
         }
         if (inner->op == "VEC_L2") {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            int32_t d = 0;
-            for (; d + 4 <= dim; d += 4) {
-                float d0 = vp[d + 0] - qp[d + 0];
-                float d1 = vp[d + 1] - qp[d + 1];
-                float d2 = vp[d + 2] - qp[d + 2];
-                float d3 = vp[d + 3] - qp[d + 3];
-                s0 += d0 * d0;
-                s1 += d1 * d1;
-                s2 += d2 * d2;
-                s3 += d3 * d3;
-            }
-            double acc = static_cast<double>(s0) + static_cast<double>(s1) +
-                         static_cast<double>(s2) + static_cast<double>(s3);
-            for (; d < dim; ++d) {
-                double df = static_cast<double>(vp[d]) - static_cast<double>(qp[d]);
-                acc += df * df;
-            }
-            return std::sqrt(acc);
+            return std::sqrt(std::max(0.0, static_cast<double>(simd_l2_sq_f32(vp, qp, dim))));
         }
-        float d0 = 0.0f, d1 = 0.0f, a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
-        int32_t d = 0;
-        for (; d + 2 <= dim; d += 2) {
-            float x0 = vp[d], y0 = qp[d], x1 = vp[d + 1], y1 = qp[d + 1];
-            d0 += x0 * y0; a0 += x0 * x0; b0 += y0 * y0;
-            d1 += x1 * y1; a1 += x1 * x1; b1 += y1 * y1;
-        }
-        double dot = static_cast<double>(d0) + static_cast<double>(d1);
-        double aa = static_cast<double>(a0) + static_cast<double>(a1);
-        double bb = static_cast<double>(b0) + static_cast<double>(b1);
-        for (; d < dim; ++d) {
-            double x = static_cast<double>(vp[d]);
-            double y = static_cast<double>(qp[d]);
-            dot += x * y; aa += x * x; bb += y * y;
-        }
-        double denom = std::sqrt(aa * bb);
-        double cos_v = (denom > 0.0) ? (dot / denom) : 0.0;
+        double cos_v = simd_cosine_f32(vp, qp, dim);
         return (smode == VecScoreMode::OneMinusCosine) ? (1.0 - cos_v) : cos_v;
     };
 
@@ -4560,8 +4629,10 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
         if (!seen_rids.insert(r).second) return;
         if (tomb && ((tomb[static_cast<size_t>(r >> 6)] >> (r & 63)) & 1ULL) != 0ULL) return;
         if (v_valid && v_valid[r] == 0u) return;
-        int32_t o0 = v_offs[r], o1 = v_offs[r + 1];
-        if (o0 < 0 || o1 < o0 || static_cast<int64_t>(o1) > flat_len || (o1 - o0) != dim) return;
+        if (!is_fvec) {
+            int32_t o0 = v_offs[r], o1 = v_offs[r + 1];
+            if (o0 < 0 || o1 < o0 || static_cast<int64_t>(o1) > flat_len || (o1 - o0) != dim) return;
+        }
         double s = exact_score(r);
         reranked.push_back({s, r});
     };
@@ -5323,6 +5394,12 @@ static std::string row_key_string(const ResultTable& rt, int64_t r) {
                 append_field(false, std::string_view(reinterpret_cast<const char*>(canon), static_cast<size_t>(2 + nb)));
                 break;
             }
+            case WarpType::FIXED_VEC: {
+                size_t rb = vec_row_bytes(col.vec_elem, col.vec_dim);
+                const uint8_t* p = col.data.data() + static_cast<size_t>(r) * rb;
+                append_field(false, std::string_view(reinterpret_cast<const char*>(p), rb));
+                break;
+            }
             case WarpType::BYTEA: {
                 GermanString g{};
                 std::memcpy(&g, col.data.data() + static_cast<size_t>(r) * sizeof(GermanString), sizeof(GermanString));
@@ -5792,12 +5869,17 @@ void collect_referenced_tables_impl(
     std::function<void(const ExprAstPtr&)> collect_expr;
     auto collect_src = [&](const TableSourceAst& src) {
         if (!src.table_name.empty()) add_table_name(src.table_name);
+        if (!src.tvf_name.empty() && is_retrieval_tvf_name(src.tvf_name)) {
+            std::string rt = extract_retrieval_tvf_table(src);
+            if (!rt.empty()) add_table_name(rt);
+        }
         if (src.subquery) collect_referenced_tables_impl(*src.subquery, out, active_ctes, views, visited_views);
         collect_expr(src.unnest_expr);
         for (const auto& row : src.values_rows) {
             for (const auto& cell : row) collect_expr(cell);
         }
         for (const auto& ta : src.tvf_args) collect_expr(ta);
+        for (const auto& na : src.tvf_named_args) collect_expr(na.expr);
     };
     collect_expr = [&](const ExprAstPtr& e) {
         if (!e) return;
@@ -6084,7 +6166,34 @@ ExecResult Session::execute_query_stmt(
                 if (ast_has_window_node(d) || ast_has_subquery_node(d)) { has_complex = true; break; }
             }
         }
-        prepare_v4_scope_tables(scope_tables, has_complex, &ref_tables);
+        // Detect tables accessed EXCLUSIVELY via retrieval TVFs so prepare_v4_scope_tables
+        // refreshes their manifest metadata WITHOUT triggering eager full-table SHM materialization.
+        std::unordered_set<std::string> direct_ref_tables;
+        std::unordered_set<std::string> tvf_ref_tables;
+        std::function<void(const QueryStmt&)> scan_tvf_refs = [&](const QueryStmt& qs) {
+            auto scan_src = [&](const TableSourceAst& src) {
+                if (!src.table_name.empty()) direct_ref_tables.insert(to_lower(src.table_name));
+                if (!src.tvf_name.empty() && is_retrieval_tvf_name(src.tvf_name)) {
+                    std::string rt = extract_retrieval_tvf_table(src);
+                    if (!rt.empty()) tvf_ref_tables.insert(rt);
+                }
+                if (src.subquery) scan_tvf_refs(*src.subquery);
+            };
+            for (const auto& c : qs.ctes) if (c.query) scan_tvf_refs(*c.query);
+            for (const auto& br : qs.branches) {
+                if (!br) continue;
+                if (br->has_from) scan_src(br->from);
+                for (const auto& j : br->joins) scan_src(j.right);
+            }
+        };
+        scan_tvf_refs(qstmt);
+        std::unordered_set<std::string> tvf_only_tables;
+        for (const auto& tn : tvf_ref_tables) {
+            if (!direct_ref_tables.contains(tn)) tvf_only_tables.insert(tn);
+        }
+        prepare_v4_scope_tables(
+            scope_tables, has_complex, &ref_tables,
+            tvf_only_tables.empty() ? nullptr : &tvf_only_tables);
     }
 
     // Table O(1) COUNT(*) and unfiltered LIMIT k <= 1024 fast-path (after v4 refresh)
@@ -6834,6 +6943,11 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             break;
         case ParsedStmt::Kind::DropIndex:
             if (!parsed.drop_index_stmt.table_name.empty() && !tables_.contains(to_lower(parsed.drop_index_stmt.table_name))) {
+                refresh_catalog_from_disk();
+            }
+            break;
+        case ParsedStmt::Kind::Reindex:
+            if (!parsed.reindex_stmt.table_name.empty() && !tables_.contains(to_lower(parsed.reindex_stmt.table_name))) {
                 refresh_catalog_from_disk();
             }
             break;

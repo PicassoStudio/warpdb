@@ -260,6 +260,18 @@ void MmapCache::bind_col_recursive(
                 }
                 if (om) om->validated_key.store(vkey, std::memory_order_release);
             }
+        } else if (cm.dtype == WarpType::FIXED_VEC) {
+            size_t rbytes = vec_row_bytes(cm.vec_elem, cm.vec_dim);
+            int64_t vkey = (expected_rows << 3) | 5LL;
+            if (!om || om->validated_key.load(std::memory_order_acquire) != vkey) {
+                if (rbytes == 0 ||
+                    (expected_rows > 0 &&
+                     (static_cast<uint64_t>(expected_rows) > std::numeric_limits<uint64_t>::max() / rbytes ||
+                      sp.bytes < static_cast<uint64_t>(expected_rows) * static_cast<uint64_t>(rbytes)))) {
+                    throw std::runtime_error("Corrupt or truncated FIXED_VEC column file: " + join_path(cm.data_file));
+                }
+                if (om) om->validated_key.store(vkey, std::memory_order_release);
+            }
         }
     }
     if (cm.dtype == WarpType::GERMAN_STRING &&

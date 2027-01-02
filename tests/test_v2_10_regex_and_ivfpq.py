@@ -34,7 +34,7 @@ def test_v2_10_capabilities_and_ann_rerank_k_capi(tmp_path):
     assert lib.warpdb_abi_version() == 2
     caps = int(lib.warpdb_capabilities())
     assert (caps & (1 << 20)) != 0  # WARPDB_CAP_FAST_REGEX
-    assert caps == 0x1FFFFF
+    assert (caps & 0x1FFFFF) == 0x1FFFFF
 
     sess = lib.warpdb_open(str(tmp_path / "capi_db").encode(), b"", b"", 2, 0)
     assert sess

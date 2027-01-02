@@ -66,6 +66,10 @@ typedef struct warpdb_result warpdb_result_t;
 #define WARPDB_CAP_CLOUD_WRITE        (1ULL << 18)
 #define WARPDB_CAP_ICEBERG_REST       (1ULL << 19)
 #define WARPDB_CAP_FAST_REGEX         (1ULL << 20)
+#define WARPDB_CAP_UPSERT             (1ULL << 21)
+#define WARPDB_CAP_FTS_BM25           (1ULL << 22)
+#define WARPDB_CAP_VEC_QUANT          (1ULL << 23)
+#define WARPDB_CAP_HYBRID_RRF         (1ULL << 24)
 
 uint32_t warpdb_abi_version(void);
 uint64_t warpdb_capabilities(void);
